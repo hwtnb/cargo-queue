@@ -112,10 +112,16 @@ a new run would wait (memory is under pressure)
 The last line is true for that moment only; nothing is reserved. When another
 run holds `gate.lock` just then, it says that a new run cannot be judged.
 
+A command holds its slot until it exits, whether or not it is building at the
+time. Give the second form only commands that do little besides run Cargo. In
+a long script that also does other work, queue each Cargo command inside it
+instead, so that other runs can go between its steps.
+
 Only commands started through cargo-queue take turns. To make coding agents use
 it, say so in their instructions, for example: "Run Cargo build, check, clippy,
-test and run commands through `cargo queue`, and scripts that call Cargo
-through `cargo-queue -- <command>`."
+test and run commands through `cargo queue`. In a script, queue each Cargo
+command the same way; wrap a whole script as `cargo-queue -- <command>` only
+when it is short and does little besides run Cargo."
 
 ### Options and environment
 
