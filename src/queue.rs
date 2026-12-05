@@ -454,6 +454,7 @@ impl Note {
         let pid = process::id();
         let incarnation = platform::incarnation(pid)?;
         let started = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let name = Self::one_line(name);
         Some(format!(
             "{pid} {incarnation} {}\n{name}\n",
             started.as_secs()
@@ -470,9 +471,13 @@ impl Note {
         let incarnation = writer.next()?;
         let started = UNIX_EPOCH.checked_add(Duration::from_secs(writer.next()?.parse().ok()?))?;
         (platform::incarnation(pid).as_deref() == Some(incarnation)).then(|| Self {
-            name: name.trim_end().to_owned(),
+            name: Self::one_line(name.strip_suffix('\n').unwrap_or(name)),
             started,
         })
+    }
+
+    fn one_line(name: &str) -> String {
+        name.replace(char::is_control, " ")
     }
 }
 
@@ -888,6 +893,19 @@ mod tests {
         ] {
             assert!(Note::read(&broken).is_none(), "{broken:?}");
         }
+    }
+
+    #[test]
+    fn notes_replace_control_characters_in_the_name() {
+        let name = "a\nb\rc\x1bd\t";
+        let expected = "a b c d ";
+        let contents = Note::write(name).expect("this process's note");
+        let (writer, display) = contents.split_once('\n').expect("a writer line");
+        assert_eq!(display, format!("{expected}\n"));
+        assert_eq!(Note::read(&contents).expect("a new note").name, expected);
+
+        let old = format!("{writer}\n{name}\n");
+        assert_eq!(Note::read(&old).expect("an old note").name, expected);
     }
 
     /// A run that ended without clearing its note leaves it for a sandboxed

@@ -16,6 +16,7 @@ pub fn trials() -> Vec<Trial> {
         runs_wait_for_the_holder_and_name_it,
         a_waiter_runs_with_stderr_closed,
         the_holder_note_is_cleared_afterwards,
+        the_holder_name_stays_on_one_line,
         a_nested_run_does_not_wait,
         the_command_sees_the_lock_as_held,
         exit_codes_follow_the_command_and_shell_conventions,
@@ -111,6 +112,39 @@ fn the_holder_note_is_cleared_afterwards() {
         fs::read_to_string(fixture.lock()).expect("read the lock"),
         ""
     );
+}
+
+fn the_holder_name_stays_on_one_line() {
+    let fixture = Fixture::new();
+    let argument = "a\nb\rc\x1bd\te";
+    let (holder, held) = fixture.hold(&["log", argument]);
+    let name = format!(
+        "pid {} in {}: {} log a b c d e",
+        holder.pid(),
+        held.cwd,
+        child_exe()
+    );
+    let note = fs::read_to_string(fixture.holder()).expect("read the holder note");
+    let (_, display) = note.split_once('\n').expect("a writer line");
+    assert_eq!(display, format!("{name}\n"));
+
+    let status = fixture.start(&["--status"]).finish();
+    assert!(status.status.success(), "{:?}", status.stderr);
+    assert_eq!(status.stdout.len(), 4, "{:?}", status.stdout);
+    assert!(
+        status.stdout[1].starts_with(&format!("slot 1: {name} (held for ")),
+        "{:?}",
+        status.stdout
+    );
+
+    let mut waiter = fixture.start_child("exit", &["0"]);
+    assert_eq!(
+        waiter.stderr_line(),
+        format!("cargo-queue: waiting for {name}")
+    );
+    assert!(holder.finish().status.success());
+    assert!(waiter.finish().status.success());
+    assert_eq!(fixture.read("log"), format!("{argument}\n"));
 }
 
 fn a_nested_run_does_not_wait() {

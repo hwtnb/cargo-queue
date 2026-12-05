@@ -174,10 +174,11 @@ from any other with the same pid (when it started, as the system records it),
 and the start of the run in seconds since the Unix epoch. The second line is
 what waiting runs print: the command as it was given, so Cargo appears as
 `cargo`, whichever toolchain's binary runs, and a `--background` run appears
-without the `taskpolicy` it runs under. A note counts only while the very process that wrote
-it is running; any other note was left by a run that ended without clearing
-it. The note lives in its own file because a Windows lock keeps other
-processes from reading the locked file.
+without the `taskpolicy` it runs under. Control characters in the displayed
+directory and command become spaces. A note counts only while the very
+process that wrote it is running; any other note was left by a run that
+ended without clearing it. The note lives in its own file because a Windows
+lock keeps other processes from reading the locked file.
 
 A run starts at once when no other run is running. Beside other runs, it
 starts only when all of the following hold:
