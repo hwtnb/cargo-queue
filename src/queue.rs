@@ -1,15 +1,16 @@
-//! The machine-wide queue: a directory of lock files, one per run that may
-//! go at once.
+//! Runs using the same queue directory share its lock files, one per run
+//! that may go at once.
 //!
 //! The directory holds:
 //! - `N.lock`, held by the run in slot N for as long as its command runs.
 //!   The slots that exist are the runs that may go at once, for every run
 //!   alike; `--setup` creates and removes them;
 //! - `N.holder`, the note that run writes when it starts. Its first line is
-//!   for other runs to check: the pid, the word that tells that process
-//!   from any other with the same pid, and the start in seconds since the
-//!   Unix epoch. Its second line names the run for the runs that wait. A
-//!   note counts only while that very process runs. It is a separate file
+//!   for other runs to check: the pid, an incarnation where the OS can
+//!   distinguish processes with the same pid, and the start in seconds since
+//!   the Unix epoch. Its second line names the run for the runs that wait.
+//!   A note counts while that process runs, or while the pid exists on Unix
+//!   systems that cannot distinguish incarnations. It is a separate file
 //!   because Windows locks are mandatory: while one process holds a lock,
 //!   no other process can read the locked file;
 //! - `gate.lock`, held while one run decides whether it may start or

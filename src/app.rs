@@ -13,15 +13,17 @@ use crate::failure::Failure;
 use crate::queue::Queue;
 
 const HELP: &str = "\
-Run one heavy build at a time across projects on this machine.
+Queue heavy builds across projects that share a queue directory.
+By default, each user has one slot.
 
 Usage:
   cargo queue [--background] <cargo arguments...>
   cargo-queue [--background] -- <command...>
   cargo-queue --setup [<slots>] | --status | --help | --version
 
-Waits for a lock in ~/.cache/cargo-queue (override with CARGO_QUEUE_DIR),
-then runs the command and releases the lock when it exits.
+Waits for a lock in ~/.cache/cargo-queue, then runs the command and releases
+the lock when it exits. To share a custom queue across projects, set
+CARGO_QUEUE_DIR to the same absolute path in each project.
 The first form runs Cargo; the second runs any command, such as a script that
 calls Cargo itself. For another toolchain, write `cargo +nightly queue build`.
 --background lowers the command's priority: on macOS it runs under
@@ -31,17 +33,19 @@ below-normal priority class.
 
 Only commands started through this wrapper queue; editors, rust-analyzer and
 plain `cargo` calls do not take the lock. A nested call inside a queued command
-(CARGO_QUEUE_HELD=1) runs at once instead of waiting for itself. SIGINT, SIGTERM
-and SIGHUP are passed to the command, and the lock is released only after it
-exits. A command stopped with Ctrl-Z keeps the lock until it is resumed or ends.
+(CARGO_QUEUE_HELD=1) runs at once instead of waiting for itself.
+On Unix, SIGINT, SIGTERM and SIGHUP are passed to the command, and the lock is
+released only after it exits. A command stopped with Ctrl-Z keeps the lock
+until it is resumed or ends. On Windows, Ctrl-C and Ctrl-Break reach the
+command through the console.
 
-`cargo-queue --setup <slots>` sets how many runs may go at once, for every run
-on the machine, and runs nothing. Without a number it sets one slot, which is
-also what a queue has before any setup. It changes nothing while a slot it
-would remove is in use. A run with nothing else running always starts. Beside
-others, it starts only when a slot is free, each of them recorded in its note
-a start at least 30 seconds ago and memory is to spare; no run starts beside
-one that could not write its note.
+`cargo-queue --setup <slots>` sets how many runs may go at once in the same
+queue directory, and runs nothing. Without a number it sets one slot, the
+same as before any setup. It changes nothing while a slot it would remove
+is in use. A run with nothing else running always starts. Beside others, it
+starts only when a slot is free, each of them recorded a start about 30 seconds
+ago or earlier, and memory is to spare. No run starts beside one that could
+not write its note.
 
 `cargo-queue --status` prints who holds each slot and for how long, what the
 memory check says, and whether a run started now would start or wait. It
@@ -54,8 +58,8 @@ Waiters print the holders recorded in N.holder beside each N.lock, or \"another
 build\" when a holder could not record itself, and print them again every
 minute.
 
-Exit status: the command's own; 128+N if signal N ended it; 127 if it was not
-found; 126 if it could not be started; 2 for usage errors, including a
+Exit status: the command's own; 128+N if signal N ended it on Unix; 127 if it
+was not found; 126 if it could not be started; 2 for usage errors, including a
 +toolchain after `queue`; 1 for other errors. On macOS, `--background`
 returns `taskpolicy`'s status if it cannot start the command.
 ";

@@ -1,11 +1,12 @@
 # cargo-queue
 
-Run heavy Cargo commands one at a time across all the projects on a machine.
+Queue heavy Cargo commands across projects that share a queue directory.
+By default, each user has one slot.
 
 Several Rust builds at once can exhaust a machine's memory, for example when
 coding agents in different projects each start `cargo test`. cargo-queue makes
-those commands take turns: each waits for a machine-wide lock, runs, and
-releases the lock when it exits.
+those commands take turns: each waits for a slot, runs, and releases the lock
+when it exits.
 
 ```bash
 cargo queue test -p some-crate            # any Cargo command
@@ -50,8 +51,8 @@ many slots:
 cargo-queue --setup 2
 ```
 
-The slots belong to the queue, so every run on the machine uses them without
-further settings. `cargo-queue --setup` without a number goes back to one
+The slots belong to the queue directory, so every run using that directory
+shares them. `cargo-queue --setup` without a number goes back to one
 slot, which is also what a queue has before any setup. While a slot it would
 remove is in use, it changes nothing and says so; run it again when that run
 has ended.
@@ -137,7 +138,7 @@ when it is short and does little besides run Cargo."
 | Name | Effect |
 |---|---|
 | `--background` | Lowers the command's priority. On macOS it runs under `taskpolicy -b`, on efficiency cores with low I/O priority, which can make builds much slower. On Windows it uses the below-normal priority class. Other systems reject it. |
-| `CARGO_QUEUE_DIR` | The directory that holds the queue's files. Defaults to `~/.cache/cargo-queue`. |
+| `CARGO_QUEUE_DIR` | The directory that holds the queue's files. Defaults to `~/.cache/cargo-queue`. To share a custom queue across projects, use the same absolute path, for example `CARGO_QUEUE_DIR=/path/to/shared-queue`. |
 | `--setup [<slots>]` | Gives the queue that many slots, one without a number, and runs nothing. |
 | `--status` | Prints the slots, the memory check and what a new run would do. Creates and changes nothing. |
 | `CARGO_QUEUE_HELD` | Set to `1` for the command. A cargo-queue started inside it runs at once instead of waiting for its own ancestor. Remove it when spawning a detached process that needs to queue after the command exits (see Limitations). |
@@ -169,22 +170,22 @@ note of two lines to the matching `1.holder`, `2.holder` and so on:
 pid 4242 in /home/me/a: cargo test
 ```
 
-The first line is for other runs: the pid, a word that tells that process
-from any other with the same pid (when it started, as the system records it),
-and the start of the run in seconds since the Unix epoch. The second line is
+The first line is for other runs: the pid, a word identifying the process
+when the OS can distinguish it from others with the same pid, and the start
+of the run in seconds since the Unix epoch. The second line is
 what waiting runs print: the command as it was given, so Cargo appears as
 `cargo`, whichever toolchain's binary runs, and a `--background` run appears
 without the `taskpolicy` it runs under. Control characters in the displayed
-directory and command become spaces. A note counts only while the very
-process that wrote it is running; any other note was left by a run that
-ended without clearing it. The note lives in its own file because a Windows
-lock keeps other processes from reading the locked file.
+directory and command become spaces. On Linux, macOS and Windows, a note
+counts only while the process that wrote it is running. Other Unix systems
+check only whether the pid exists. The note lives in its own file because a
+Windows lock keeps other processes from reading the locked file.
 
 A run starts at once when no other run is running. Beside other runs, it
 starts only when all of the following hold:
 
 - a slot is free;
-- every running run recorded a start at least 30 seconds ago, since a
+- every running run recorded a start about 30 seconds ago or earlier, since a
   build's memory use grows after it starts. A run's start is when it wrote
   its note. A run that could not write its note, as in a sandbox, records
   no start, so no run starts beside it;
@@ -246,9 +247,11 @@ shows as "another build".
 
 ## Development
 
-Run the checks with `cargo fmt --check`, `cargo clippy --all-targets -- -D
-warnings` and `cargo test`; CI runs them on Linux, macOS and Windows. The
-tests use a private queue directory and never touch the real one.
+Run `cargo fmt --check`, `cargo queue clippy --all-targets -- -D warnings`
+and `cargo queue test` on a shared development machine. For the local
+cross-target Clippy commands, see [AGENTS.md](AGENTS.md). CI checks formatting
+on Ubuntu and runs Clippy and tests natively on Linux (GNU), macOS and
+Windows. The tests use a private queue directory.
 [AGENTS.md](AGENTS.md) is the contributor guide, written for coding agents and
 people alike.
 

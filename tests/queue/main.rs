@@ -3,8 +3,8 @@
 //! The commands cargo-queue runs here are this test executable itself in a
 //! child role (see `child`), so the tests need no shell and run on Windows
 //! too. The custom harness lets the executable take that role before it
-//! parses any test arguments. Only tests about Unix signals script their
-//! commands with `sh`.
+//! parses any test arguments. The Unix signal and macOS priority tests also
+//! use `sh`.
 
 /// Registers test functions under their own names.
 macro_rules! trials {

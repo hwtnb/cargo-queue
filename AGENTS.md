@@ -1,9 +1,9 @@
 # Agent Operating Guide
 
-cargo-queue is a small Rust wrapper that runs heavy Cargo commands one at a
-time across the projects on a machine. [README](README.md) is for people who
-install and use it; this file is contributor guidance. `CLAUDE.md` is a
-symlink to this file.
+cargo-queue is a small Rust wrapper that queues heavy Cargo commands across
+projects that share a queue directory. The default is one slot per user.
+[README](README.md) is for people who install and use it; this file is
+contributor guidance. `CLAUDE.md` is a symlink to this file.
 
 ## Contracts to keep
 
@@ -18,7 +18,8 @@ examples, and update README with them.
   Only leading options belong
   to cargo-queue; everything from the first other argument on reaches Cargo
   unchanged.
-- Environment: `CARGO_QUEUE_DIR` names the queue directory,
+- Environment: `CARGO_QUEUE_DIR` names the queue directory. Use the same
+  absolute path to share a custom queue across projects.
   `CARGO_QUEUE_HELD=1` marks a nested call, and `CARGO` names the Cargo to
   run. Everything else
   passes through to the command unchanged. On macOS, SIP removes `DYLD_*`
@@ -32,14 +33,16 @@ examples, and update README with them.
   them, and a run creates slot 1 when there is none. Lock files are only
   opened and locked, never written. The holder note lives in `N.holder` and
   has two lines: `<PID> <incarnation> <start in Unix seconds>`, then
-  `pid <PID> in <cwd>: <command>`, which waiting runs print. It counts only
-  while the process with that pid and incarnation runs.
+  `pid <PID> in <cwd>: <command>`, which waiting runs print. On Linux, macOS
+  and Windows it counts only while the process with that pid and incarnation
+  runs. Other Unix systems check only whether the pid exists.
 - Messages: the "waiting for", "still waiting after" and "started after"
   lines on stderr and the lines of `--status` on stdout, as README shows
   them. `--status` judges a new run with the code a real run uses; keep it
   so.
-- Exit codes: the command's own; 128+N for signal N; 127 when the command is
-  not found; 126 when it cannot be started; 2 for usage errors; 1 otherwise.
+- Exit codes: the command's own; 128+N for signal N on Unix; 127 when the
+  command is not found; 126 when it cannot be started; 2 for usage errors;
+  1 otherwise.
   On macOS, `--background` returns `taskpolicy`'s status if it cannot start
   the command.
 
@@ -69,20 +72,24 @@ examples, and update README with them.
   read memory pressure and swap first; use one or two jobs when memory is
   tight. `cargo fmt` needs no queue. A queued run may wait for another
   project's build.
-- Before a commit, run `cargo fmt --check`, `cargo queue test`, and
-  `cargo queue clippy --all-targets -- -D warnings` for the host and for
-  `--target x86_64-pc-windows-msvc` and `--target x86_64-unknown-linux-musl`.
-  `.github/workflows/ci.yml` runs the same checks natively on Linux, macOS
-  and Windows; change both together.
+- Before a commit, run `cargo fmt --check` and `cargo queue test` on the
+  host, and `cargo queue clippy --all-targets -- -D warnings` for the host
+  and for `--target x86_64-pc-windows-msvc` and
+  `--target x86_64-unknown-linux-musl`. The cross-target commands check
+  compilation and lints. `.github/workflows/ci.yml` checks formatting in an
+  Ubuntu job and runs Clippy and tests natively on Linux (GNU), macOS and
+  Windows.
 - Integration tests in `tests/queue/` must run on Windows as well as Unix.
   The commands cargo-queue runs there are the test executable itself in a
   role from `child.rs`, which is why the target uses a `libtest-mimic`
   harness. Put shared behavior in `portable.rs` and system-specific behavior
-  in `unix.rs` or `windows.rs`; only Unix signal tests script commands with
-  `sh`.
+  in `unix.rs` or `windows.rs`. The Unix signal tests use `sh` to exercise
+  signal handling, and the macOS priority test uses it to query its own
+  priority.
 - Tests run the built binary with a private `CARGO_QUEUE_DIR` and remove
   `CARGO_QUEUE_HELD`, which `cargo queue test` sets. Order events through
-  pipes and the "waiting for" line, never sleeps; the first launch of a fresh
+  pipes and the "waiting for" line. The Unix startup signal test uses sleeps
+  to sample different points during launch. The first launch of a fresh
   binary can take most of a second.
 - Never point a development build at the real queue directory. Check sandbox
   behavior with `codex sandbox -c 'sandbox_mode="workspace-write"' --

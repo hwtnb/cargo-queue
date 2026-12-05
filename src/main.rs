@@ -1,4 +1,4 @@
-//! Runs one heavy build at a time across projects on this machine.
+//! Queues heavy builds across projects that share a queue directory.
 
 mod app;
 mod child;
