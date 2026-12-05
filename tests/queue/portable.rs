@@ -170,7 +170,7 @@ fn a_nested_run_does_not_wait() {
     nested.env("CARGO_QUEUE_HELD", "1");
     let nested = Run::start(nested).finish();
     assert!(nested.status.success());
-    assert_eq!(nested.stdout, ["nested"]);
+    assert_eq!(nested.stdout, ["1", r#""nested""#]);
     assert!(nested.stderr.is_empty(), "{:?}", nested.stderr);
     assert!(holder.finish().status.success());
 }
@@ -244,11 +244,32 @@ fn read_only_lock_and_holder_files_still_queue() {
 
 fn the_cargo_form_runs_cargo_from_the_environment() {
     let fixture = Fixture::new();
-    let mut command = fixture.cargo_queue(&["queue", "test", "--release", "--", "--nocapture"]);
+    let mut command = fixture.cargo_queue(&[
+        "queue",
+        "test",
+        "--release",
+        "--",
+        "--nocapture",
+        "two words",
+        "",
+        "first\nsecond",
+    ]);
     command.env("CARGO", child_exe()).env(ROLE, "print-args");
     let run = Run::start(command).finish();
     assert!(run.status.success(), "{:?}", run.stderr);
-    assert_eq!(run.stdout, ["test --release -- --nocapture"]);
+    assert_eq!(
+        run.stdout,
+        [
+            "7",
+            r#""test""#,
+            r#""--release""#,
+            r#""--""#,
+            r#""--nocapture""#,
+            r#""two words""#,
+            r#""""#,
+            r#""first\nsecond""#,
+        ]
+    );
 }
 
 fn the_note_names_cargo_without_its_path() {
@@ -269,7 +290,8 @@ fn the_command_form_skips_the_subcommand_name() {
     let mut command = fixture.cargo_queue(&["queue", "--", &exe, "ran"]);
     command.env(ROLE, "print-args");
     let run = Run::start(command).finish();
-    assert_eq!(run.stdout, ["ran"]);
+    assert!(run.status.success(), "{:?}", run.stderr);
+    assert_eq!(run.stdout, ["1", r#""ran""#]);
 }
 
 fn help_version_and_usage_errors() {

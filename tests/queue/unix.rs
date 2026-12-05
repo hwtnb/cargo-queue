@@ -1,8 +1,10 @@
 //! Unix: signals reach the command, and the sandbox and `--background`
 //! behavior of Unix systems.
 
+use std::ffi::OsStr;
 use std::fs::{self, Permissions};
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
@@ -20,6 +22,7 @@ pub fn trials() -> Vec<Trial> {
     trials![
         an_exit_timeout_stops_the_command,
         an_output_timeout_stops_the_pipe_holder,
+        the_command_receives_non_utf8_arguments,
         a_command_ended_by_a_signal_exits_with_128_plus_its_number,
         sigterm_reaches_the_command_and_the_lock_outlasts_it,
         a_signal_during_startup_never_leaves_the_command_running,
@@ -137,6 +140,15 @@ fn an_output_timeout_stops_the_pipe_holder() {
             .expect("the pipe holder should stop"),
         0
     );
+}
+
+fn the_command_receives_non_utf8_arguments() {
+    let fixture = Fixture::new();
+    let mut command = fixture.child("print-args", &[]);
+    command.arg(OsStr::from_bytes(b"non-\xff-utf8"));
+    let run = Run::start(command).finish();
+    assert!(run.status.success(), "{:?}", run.stderr);
+    assert_eq!(run.stdout, ["1", r#""non-\xFF-utf8""#]);
 }
 
 pub fn kill(pid: u32) {

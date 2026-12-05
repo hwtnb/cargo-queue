@@ -15,6 +15,14 @@ pub fn run_if_requested() {
     let Some(role) = env::var_os(ROLE) else {
         return;
     };
+    if role == "print-args" {
+        let args = env::args_os().skip(1);
+        println!("{}", args.len());
+        for arg in args {
+            println!("{arg:?}");
+        }
+        process::exit(0);
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     let code = match role.to_str().expect("a UTF-8 role") {
         "hold" => hold(&args),
@@ -24,10 +32,6 @@ pub fn run_if_requested() {
                 .map_or(0, |code| code.parse().expect("an exit code"))
         }
         "exit" => args[0].parse().expect("an exit code"),
-        "print-args" => {
-            println!("{}", args.join(" "));
-            0
-        }
         "print-env" => {
             println!("{}", env::var(&args[0]).unwrap_or_default());
             0
