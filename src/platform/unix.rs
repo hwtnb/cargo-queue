@@ -1,8 +1,13 @@
-//! Unix: SIGINT, SIGTERM and SIGHUP go on to the command, and cargo-queue
-//! stays until the command exits.
+//! Unix: cargo-queue passes on SIGINT, SIGTERM and SIGHUP and stays until
+//! the command exits. Once cargo-queue finishes starting the command, it
+//! skips forwarding SIGINT only if it confirms that both processes share
+//! their controlling terminal's foreground group at the time of the check.
 
 use std::ffi::{OsString, c_int};
+use std::fs::OpenOptions;
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 
@@ -32,8 +37,25 @@ impl Supervision {
         })
     }
 
+    pub async fn finish_startup(&mut self, child: &Child) {
+        // The current-thread runtime polls its signal driver when this
+        // top-level future yields. A queued SIGINT may predate the child,
+        // so pass it on even if the terminal may already have reached it.
+        tokio::task::yield_now().await;
+        tokio::select! {
+            biased;
+            Some(()) = self.interrupt.recv() => {
+                if let Some(pid) = child.id() {
+                    send_signal(pid as libc::pid_t, libc::SIGINT);
+                }
+            }
+            () = std::future::ready(()) => {}
+        }
+    }
+
     pub async fn next_interruption(&mut self) -> Interruption {
         tokio::select! {
+            biased;
             _ = self.interrupt.recv() => libc::SIGINT,
             _ = self.terminate.recv() => libc::SIGTERM,
             _ = self.hangup.recv() => libc::SIGHUP,
@@ -41,14 +63,76 @@ impl Supervision {
     }
 
     pub fn forward(&self, child: &Child, signal: Interruption) {
-        // `id` is `None` once `wait` has reaped the child, so the pid cannot
-        // belong to another process by now.
         if let Some(pid) = child.id() {
-            // SAFETY: kill takes plain integers. It fails only with ESRCH when
-            // the child has exited but is not reaped yet, which needs nothing.
-            unsafe { libc::kill(pid as libc::pid_t, signal) };
+            let pid = pid as libc::pid_t;
+            if signal != libc::SIGINT || !shares_foreground_group(pid) {
+                send_signal(pid, signal);
+            }
         }
     }
+}
+
+fn send_signal(pid: libc::pid_t, signal: Interruption) {
+    // SAFETY: kill takes plain integers. The callers use Child::id, which
+    // stops returning a PID once wait has reaped the child.
+    unsafe { libc::kill(pid, signal) };
+}
+
+fn shares_foreground_group(child: libc::pid_t) -> bool {
+    let Ok(tty) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open("/dev/tty")
+    else {
+        return false;
+    };
+    // SAFETY: The descriptor stays open and child is the spawned command.
+    unsafe {
+        let foreground = libc::tcgetpgrp(tty.as_raw_fd());
+        foreground > 0 && foreground == libc::getpgrp() && foreground == libc::getpgid(child)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_sigint_pending_before_spawn_is_forwarded_to_the_command() {
+    struct RestoreMask(libc::sigset_t);
+
+    impl Drop for RestoreMask {
+        fn drop(&mut self) {
+            // SAFETY: Restore the mask saved on this same test thread.
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+        }
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut supervision = Supervision::start().unwrap();
+            // SAFETY: The sets are initialized and the runtime stays on this
+            // thread. Unblock SIGINT so the installed handler can receive it.
+            let _mask = unsafe {
+                let mut interrupt = std::mem::zeroed();
+                let mut previous = std::mem::zeroed();
+                libc::sigemptyset(&mut interrupt);
+                libc::sigaddset(&mut interrupt, libc::SIGINT);
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &interrupt, &mut previous),
+                    0
+                );
+                RestoreMask(previous)
+            };
+            // SAFETY: Tokio has installed a handler for SIGINT.
+            assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+
+            let mut command = Command::new("sleep");
+            command.arg("5").kill_on_drop(true);
+            let mut child = command.spawn().unwrap();
+            supervision.finish_startup(&child).await;
+            assert_eq!(child.wait().await.unwrap().signal(), Some(libc::SIGINT));
+        });
 }
 
 /// The command's exit code, or 128 + N when signal N ended it, as shells

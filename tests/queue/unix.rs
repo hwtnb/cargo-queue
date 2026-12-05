@@ -2,14 +2,16 @@
 //! behavior of Unix systems.
 
 use std::ffi::OsStr;
-use std::fs::{self, Permissions};
-use std::io::{self, Read};
+use std::fs::{self, File, Permissions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,11 +27,19 @@ pub fn trials() -> Vec<Trial> {
         the_command_receives_non_utf8_arguments,
         a_command_ended_by_a_signal_exits_with_128_plus_its_number,
         sigterm_reaches_the_command_and_the_lock_outlasts_it,
+        foreground_ctrl_c_reaches_the_command_once,
+        pid_sigint_outside_the_foreground_reaches_the_command_once,
+        ctrl_c_during_startup_never_leaves_the_command_running,
         a_signal_during_startup_never_leaves_the_command_running,
         a_stopped_command_keeps_the_lock,
         a_missing_lock_file_in_a_read_only_directory_is_explained,
         background,
     ];
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let trials = trials
+        .into_iter()
+        .chain(trials![an_executable_without_a_shebang_fails_to_start])
+        .collect();
     #[cfg(target_os = "macos")]
     let trials = trials
         .into_iter()
@@ -44,6 +54,10 @@ pub fn trials() -> Vec<Trial> {
 /// Observes exit without reaping the group leader. Its PID cannot be reused
 /// while a later output timeout can still signal the group by that number.
 pub fn run_has_exited(pid: u32) -> bool {
+    run_has_event(pid, libc::WEXITED)
+}
+
+fn run_has_event(pid: u32, event: libc::c_int) -> bool {
     // SAFETY: A zeroed siginfo_t is valid and lets us detect no status.
     let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
     // SAFETY: `info` is writable and `pid` is the specific child we spawned.
@@ -52,7 +66,7 @@ pub fn run_has_exited(pid: u32) -> bool {
             libc::P_PID,
             pid as libc::id_t,
             &raw mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            event | libc::WNOHANG | libc::WNOWAIT,
         )
     };
     if result == 0 {
@@ -196,6 +210,20 @@ fn a_command_ended_by_a_signal_exits_with_128_plus_its_number() {
     assert_eq!(run.status.code(), Some(128 + 15));
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn an_executable_without_a_shebang_fails_to_start() {
+    let fixture = Fixture::new();
+    let script = fixture.path("no-shebang");
+    fs::write(&script, "exit 7\n").expect("write a script without a shebang");
+    fs::set_permissions(&script, Permissions::from_mode(0o755))
+        .expect("make the script executable");
+
+    // On Linux GNU, adding a pre_exec hook makes Rust fall back to execvp,
+    // which would run this file through a shell and return 7 instead.
+    let run = fixture.start(&["--", "./no-shebang"]).finish();
+    assert_eq!(run.status.code(), Some(126), "{:?}", run.stderr);
+}
+
 fn sigterm_reaches_the_command_and_the_lock_outlasts_it() {
     let fixture = Fixture::new();
     let script = "trap 'echo terminating; sleep 0.2; echo exited >> log; exit 0' TERM; \
@@ -215,6 +243,167 @@ fn sigterm_reaches_the_command_and_the_lock_outlasts_it() {
     assert_eq!(held.status.code(), Some(0));
     assert!(waiter.finish().status.success());
     assert_eq!(fixture.read("log"), "exited\nwaiter\n");
+}
+
+/// Keeps stdout and stderr on pipes so Ctrl-C reaches the process group
+/// through the terminal without mixing terminal input with the test output.
+fn start_in_terminal(mut command: Command) -> (Run, File) {
+    // SAFETY: openpty writes two descriptors into valid storage; passing
+    // null for the optional outputs uses the terminal's default settings.
+    let (master, slave) = unsafe {
+        let mut master = -1;
+        let mut slave = -1;
+        if libc::openpty(
+            &mut master,
+            &mut slave,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ) != 0
+        {
+            panic!("open a pseudo-terminal: {}", io::Error::last_os_error());
+        }
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    // SAFETY: Both descriptors remain open. The terminal attributes are
+    // initialized by tcgetattr before they are read or changed.
+    unsafe {
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        }
+        let fd = slave.as_raw_fd();
+        let mut settings = std::mem::zeroed::<libc::termios>();
+        assert_eq!(libc::tcgetattr(fd, &mut settings), 0);
+        // macOS drains the terminal on session exit. Keep Ctrl-C from
+        // echoing into the master, which these tests only write to.
+        settings.c_lflag = (settings.c_lflag | libc::ISIG) & !libc::ECHO;
+        settings.c_cc[libc::VINTR] = 3;
+        assert_eq!(libc::tcsetattr(fd, libc::TCSANOW, &settings), 0);
+    }
+    command.stdin(slave);
+    // SAFETY: The hook only calls into the kernel. The child has already
+    // opened the slave as stdin. TIOCSCTTY makes this the foreground group.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    (Run::start_with_output_pipes(command), master)
+}
+
+const INTERRUPT_SCRIPT: &str = r#"
+    trap 'echo interrupted >> log; echo interrupted; interrupted=1' INT
+    trap 'echo supervised' TERM
+    echo ready
+    attempt=0
+    while [ "$attempt" -lt 1000 ]; do
+        if [ -n "$interrupted" ] && [ -f release ]; then
+            sleep 0.25
+            echo exited >> log
+            exit 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 0.03
+    done
+    exit 86"#;
+
+fn waiting_command(fixture: &Fixture) -> Run {
+    let mut waiter = fixture.start_child("append", &["log", "waiter"]);
+    assert!(
+        waiter
+            .stderr_line()
+            .starts_with("cargo-queue: waiting for ")
+    );
+    waiter
+}
+
+fn check_single_interrupt(fixture: &Fixture, holder: Run, waiter: Run) {
+    fs::write(fixture.path("release"), "").expect("let the command exit");
+    let finished = holder.finish();
+    assert!(finished.status.success(), "{:?}", finished.stderr);
+    assert!(waiter.finish().status.success());
+    assert_eq!(fixture.read("log"), "interrupted\nexited\nwaiter\n");
+}
+
+fn foreground_ctrl_c_reaches_the_command_once() {
+    let fixture = Fixture::new();
+    let command = fixture.cargo_queue(&["--", "sh", "-c", INTERRUPT_SCRIPT]);
+    let (mut holder, mut terminal) = start_in_terminal(command);
+    assert_eq!(holder.stdout_line(), "ready");
+    let waiter = waiting_command(&fixture);
+
+    // The child can print before spawn returns in the wrapper. Wait for
+    // a forwarded SIGTERM to make sure supervision has reached the loop.
+    send_signal(holder.pid(), "TERM");
+    assert_eq!(holder.stdout_line(), "supervised");
+
+    // Let the child handle the terminal's signal before the wrapper makes
+    // its forwarding decision, so two SIGINTs cannot merge into one.
+    let pid = holder.pid();
+    let resume = ResumeOnDrop(pid);
+    send_signal(pid, "STOP");
+    assert!(wait_until(Instant::now() + TIMEOUT, || {
+        run_has_event(pid, libc::WSTOPPED)
+    }));
+    terminal.write_all(b"\x03").expect("type Ctrl-C");
+    assert_eq!(holder.stdout_line(), "interrupted");
+    drop(resume);
+    // Supervision checks a ready SIGINT before forwarding a ready SIGTERM.
+    send_signal(pid, "TERM");
+    assert_eq!(holder.stdout_line(), "supervised");
+    check_single_interrupt(&fixture, holder, waiter);
+}
+
+struct ResumeOnDrop(u32);
+
+impl Drop for ResumeOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: The test still owns the unreaped cargo-queue process.
+        unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGCONT) };
+    }
+}
+
+fn pid_sigint_outside_the_foreground_reaches_the_command_once() {
+    let fixture = Fixture::new();
+    let (mut holder, ready) = start_script(&fixture, INTERRUPT_SCRIPT);
+    assert_eq!(ready, "ready");
+    let waiter = waiting_command(&fixture);
+
+    send_signal(holder.pid(), "INT");
+    assert_eq!(holder.stdout_line(), "interrupted");
+    check_single_interrupt(&fixture, holder, waiter);
+}
+
+/// Samples Ctrl-C across launch, with the exact pre-fork case covered by
+/// the supervision unit test.
+fn ctrl_c_during_startup_never_leaves_the_command_running() {
+    let fixture = Fixture::new();
+    let mut interrupted_command = false;
+    for attempt in 0.. {
+        if attempt >= 10 && interrupted_command {
+            break;
+        }
+        assert!(attempt < 100, "no Ctrl-C arrived after startup");
+        let pidfile = format!("pty-pid-{attempt}");
+        let script = format!("echo $$ > {pidfile}; exec sleep 30");
+        let command = fixture.cargo_queue(&["--", "sh", "-c", &script]);
+        let (run, mut terminal) = start_in_terminal(command);
+        thread::sleep(Duration::from_millis(5 * attempt));
+        terminal
+            .write_all(b"\x03")
+            .expect("type Ctrl-C during launch");
+        let status = run.finish().status;
+        match (status.signal(), status.code()) {
+            (Some(libc::SIGINT), _) => {}
+            (_, Some(130)) => interrupted_command = true,
+            _ => panic!("attempt {attempt}: {status:?}"),
+        }
+        let pid = fixture.read(&pidfile);
+        assert!(pid.trim().is_empty() || !is_alive(pid.trim()));
+    }
 }
 
 /// Sends SIGTERM at spread-out moments of startup. Measured on an M-series

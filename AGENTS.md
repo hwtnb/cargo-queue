@@ -38,6 +38,11 @@ examples, and update README with them.
   lines on stderr and the lines of `--status` on stdout, as README shows
   them. `--status` judges a new run with the code a real run uses; keep it
   so.
+- Signals: on Unix, `SIGTERM` and `SIGHUP` are forwarded to the command, and
+  `SIGINT` is forwarded unless cargo-queue has finished starting the command
+  and confirms at forwarding time that both processes share their controlling
+  terminal's foreground process group. On Windows, console events reach the
+  command directly. In both cases the lock stays held until the command exits.
 - Exit codes: the command's own; 128+N for signal N on Unix; 127 when the
   command is not found; 126 when it cannot be started; 2 for usage errors;
   1 otherwise.
@@ -56,8 +61,8 @@ examples, and update README with them.
 - `src/platform.rs` re-exports the names that `src/platform/unix.rs` and
   `src/platform/windows.rs` both define: signal or console handling,
   forwarding, the Windows job object, `--background`, exit status, which
-  process has a pid and whether memory is to spare. Keep
-  `cfg` out of the shared modules; extend that common surface instead.
+  process has a pid and whether memory is to spare. Keep `cfg` out of the
+  shared modules; extend that common surface instead.
 - Every new crate needs a stated reason. Write dependency versions as
   `major.minor` (for example `"1.54"`); `Cargo.lock` is tracked. The package
   sets no `rust-version`.
@@ -84,7 +89,7 @@ examples, and update README with them.
   priority.
 - Tests run the built binary with a private `CARGO_QUEUE_DIR` and remove
   `CARGO_QUEUE_HELD`, which `cargo queue test` sets. Order events through
-  pipes and the "waiting for" line. The Unix startup signal test uses sleeps
+  pipes and the "waiting for" line. The Unix startup signal tests use sleeps
   to sample different points during launch. The first launch of a fresh
   binary can take most of a second.
 - Never point a development build at the real queue directory. Check sandbox

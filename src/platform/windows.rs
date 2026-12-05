@@ -54,6 +54,8 @@ impl Supervision {
         }
     }
 
+    pub async fn finish_startup(&mut self, _child: &Child) {}
+
     pub fn forward(&self, _child: &Child, _event: Interruption) {}
 }
 

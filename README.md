@@ -200,11 +200,16 @@ from deciding at once, and keeps `--setup` from changing the slots while one
 decides. Runs that are already going are never paused.
 
 On Unix, SIGINT, SIGTERM and SIGHUP are passed on to the command, and the lock
-is released only after the command has exited. On Windows, Ctrl-C and
-Ctrl-Break reach the command through the console. When cargo-queue sets up
-a job object successfully, Windows ends the command if cargo-queue is
-terminated. If setup fails, cargo-queue warns and continues, and the command
-may outlive it.
+is released only after the command has exited. Once cargo-queue finishes
+starting the command, it skips forwarding SIGINT only if it confirms at
+forwarding time that both processes share their controlling terminal's
+foreground process group, since the terminal already delivers Ctrl-C to both;
+otherwise, including if it cannot query the controlling terminal or either
+process is not in the foreground group when it checks, it forwards SIGINT. On
+Windows, Ctrl-C and Ctrl-Break reach the command through the console. When
+cargo-queue sets up a job object successfully, Windows ends the command if
+cargo-queue is terminated. If setup fails, cargo-queue warns and continues,
+and the command may outlive it.
 
 cargo-queue opens the lock files read-only, which is all locking needs. A
 sandbox that denies writes to them, such as Codex's `workspace-write` mode,
@@ -230,6 +235,11 @@ shows as "another build".
 - A command stopped with Ctrl-Z keeps the lock until it resumes or ends.
 - On Unix, if cargo-queue itself is killed with SIGKILL, the command keeps
   running without holding the lock.
+- On Unix, once cargo-queue finishes starting the command, a PID-only SIGINT
+  to cargo-queue is not forwarded to the command if cargo-queue confirms at
+  forwarding time that both processes share their controlling terminal's
+  foreground process group; send SIGTERM to cargo-queue or SIGINT to the
+  process group instead.
 - A process that outlives the queued command can still inherit
   `CARGO_QUEUE_HELD=1`. Any later cargo-queue it starts skips the queue.
   When launching a detached process that needs to queue after the original

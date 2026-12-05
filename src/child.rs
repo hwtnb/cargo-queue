@@ -67,6 +67,7 @@ async fn supervise(mut command: Command) -> Result<i32, Failure> {
             ),
         )
     })?;
+    supervision.finish_startup(&child).await;
     loop {
         tokio::select! {
             status = child.wait() => return Ok(platform::exit_code(status?)),

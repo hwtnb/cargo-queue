@@ -139,8 +139,14 @@ impl Run {
     pub fn start(mut command: Command) -> Self {
         #[cfg(unix)]
         command.process_group(0);
+        command.stdin(Stdio::piped());
+        Self::start_with_output_pipes(command)
+    }
+
+    /// A Unix terminal test creates a session, which already gives it a
+    /// dedicated process group for timeout cleanup.
+    pub fn start_with_output_pipes(mut command: Command) -> Self {
         let mut child = command
-            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

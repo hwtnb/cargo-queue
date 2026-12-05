@@ -35,10 +35,12 @@ On Windows it uses the below-normal priority class.
 Only commands started through this wrapper queue; editors, rust-analyzer and
 plain `cargo` calls do not take the lock. A nested call inside a queued command
 (CARGO_QUEUE_HELD=1) runs at once instead of waiting for itself.
-On Unix, SIGINT, SIGTERM and SIGHUP are passed to the command, and the lock is
-released only after it exits. A command stopped with Ctrl-Z keeps the lock
-until it is resumed or ends. On Windows, Ctrl-C and Ctrl-Break reach the
-command through the console.
+On Unix, SIGINT, SIGTERM and SIGHUP are passed to the command. Once cargo-queue
+finishes starting the command, it skips forwarding SIGINT only if it confirms
+that both processes share the controlling terminal's foreground group at the
+time of the check. The lock is released only after the command exits. A command
+stopped with Ctrl-Z keeps the lock until it is resumed or ends. On Windows,
+Ctrl-C and Ctrl-Break reach the command through the console.
 
 `cargo-queue --setup <slots>` sets how many runs may go at once in the same
 queue directory, and runs nothing. Without a number it sets one slot, the
