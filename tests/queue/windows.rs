@@ -3,10 +3,12 @@
 //! Ctrl-C is not tested. Generating it needs a console shared with the test,
 //! and the event would reach the test runner too.
 
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::{Command, Stdio};
 
 use libtest_mimic::Trial;
-use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, OpenProcess,
     PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -45,28 +47,34 @@ pub fn print_priority() -> i32 {
     0
 }
 
-/// Waits until the process exits; true unless it is still running at the
-/// timeout.
-fn exits_in_time(pid: u32) -> bool {
-    // SAFETY: OpenProcess takes plain values and returns null for a process
-    // that no longer exists.
-    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-    if process.is_null() {
-        return true;
-    }
-    let millis = u32::try_from(TIMEOUT.as_millis()).expect("a timeout of seconds");
-    // SAFETY: `process` is a valid handle opened with SYNCHRONIZE access.
-    let exited = unsafe { WaitForSingleObject(process, millis) } == WAIT_OBJECT_0;
-    // SAFETY: `process` is a valid handle that is not used again.
-    unsafe { CloseHandle(process) };
-    exited
-}
-
 fn terminating_cargo_queue_ends_the_command() {
     let fixture = Fixture::new();
     let (holder, held) = fixture.hold(&[]);
+    // SAFETY: OpenProcess takes plain values and returns null on failure.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, held.pid) };
+    assert!(
+        !process.is_null(),
+        "open the running command: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: OpenProcess returned a valid, owned handle.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+
     kill(holder.pid());
-    assert!(exits_in_time(held.pid), "the command outlived cargo-queue");
+    let millis = u32::try_from(TIMEOUT.as_millis()).expect("a timeout of seconds");
+    // SAFETY: `process` is a valid handle opened with SYNCHRONIZE access.
+    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), millis) };
+    assert_ne!(
+        waited,
+        WAIT_FAILED,
+        "wait for the command: {}",
+        io::Error::last_os_error()
+    );
+    assert_eq!(waited, WAIT_OBJECT_0, "the command outlived cargo-queue");
+    assert!(
+        !holder.finish().status.success(),
+        "cargo-queue was not terminated"
+    );
     let next = fixture.start_child("exit", &["0"]).finish();
     assert!(next.status.success());
     assert!(next.stderr.is_empty(), "{:?}", next.stderr);

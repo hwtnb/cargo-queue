@@ -1,7 +1,6 @@
 //! Windows: Ctrl-C and Ctrl-Break reach every process on the console, the
-//! command included, so cargo-queue only has to outlive them. A job object
-//! ends the command if cargo-queue itself is terminated, so the command never
-//! runs on after the lock is released.
+//! command included, so cargo-queue only has to outlive them. When set up
+//! successfully, a job object ends the command if cargo-queue is terminated.
 
 use std::ffi::OsString;
 use std::io::{self, Write};

@@ -201,8 +201,10 @@ decides. Runs that are already going are never paused.
 
 On Unix, SIGINT, SIGTERM and SIGHUP are passed on to the command, and the lock
 is released only after the command has exited. On Windows, Ctrl-C and
-Ctrl-Break reach the command through the console, and a job object ends the
-command if cargo-queue is terminated.
+Ctrl-Break reach the command through the console. When cargo-queue sets up
+a job object successfully, Windows ends the command if cargo-queue is
+terminated. If setup fails, cargo-queue warns and continues, and the command
+may outlive it.
 
 cargo-queue opens the lock files read-only, which is all locking needs. A
 sandbox that denies writes to them, such as Codex's `workspace-write` mode,
