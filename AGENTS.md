@@ -24,7 +24,9 @@ examples, and update README with them.
   passes through to the command unchanged. On macOS, SIP removes `DYLD_*`
   variables when a protected binary such as `/usr/bin/env` or `/bin/sh`
   starts; never start the command through one, or a directly invoked `$CARGO`
-  loses rustup's library path.
+  loses rustup's library path. The existing macOS `--background` path is an
+  exception because it starts the command through `taskpolicy -b`, which
+  strips `DYLD_*`.
 - Files: the queue directory holds `N.lock` per slot and `gate.lock`. The
   slots that exist are the runs that may go at once; only `--setup` removes
   them, and a run creates slot 1 when there is none. Lock files are only
@@ -38,6 +40,8 @@ examples, and update README with them.
   so.
 - Exit codes: the command's own; 128+N for signal N; 127 when the command is
   not found; 126 when it cannot be started; 2 for usage errors; 1 otherwise.
+  On macOS, `--background` returns `taskpolicy`'s status if it cannot start
+  the command.
 
 ## Code layout
 

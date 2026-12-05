@@ -140,7 +140,7 @@ when it is short and does little besides run Cargo."
 | `CARGO_QUEUE_DIR` | The directory that holds the queue's files. Defaults to `~/.cache/cargo-queue`. |
 | `--setup [<slots>]` | Gives the queue that many slots, one without a number, and runs nothing. |
 | `--status` | Prints the slots, the memory check and what a new run would do. Creates and changes nothing. |
-| `CARGO_QUEUE_HELD` | Set to `1` for the command. A cargo-queue started inside it runs at once instead of waiting for its own ancestor. |
+| `CARGO_QUEUE_HELD` | Set to `1` for the command. A cargo-queue started inside it runs at once instead of waiting for its own ancestor. Remove it when spawning a detached process that needs to queue after the command exits (see Limitations). |
 
 ### Exit status
 
@@ -148,8 +148,8 @@ when it is short and does little besides run Cargo."
 |---|---|
 | The command's own | The command exited normally. |
 | 128 + N | Signal N ended the command (Unix). |
-| 127 | The command was not found. |
-| 126 | The command could not be started. |
+| 127 | The command was not found. For macOS `--background`, see Limitations. |
+| 126 | The command could not be started. For macOS `--background`, see Limitations. |
 | 2 | The arguments name no command, put a `+toolchain` after `queue`, give `--setup` something other than a number from 1 up, add arguments after `--status` or the slot count, or ask for something this system does not support. |
 | 1 | Another error, such as a lock file that cannot be created, a `--setup` that would remove a slot in use, or `--status`, `--help` or `--version` whose output could not be written. |
 
@@ -228,6 +228,19 @@ shows as "another build".
 - A command stopped with Ctrl-Z keeps the lock until it resumes or ends.
 - On Unix, if cargo-queue itself is killed with SIGKILL, the command keeps
   running without holding the lock.
+- A process that outlives the queued command can still inherit
+  `CARGO_QUEUE_HELD=1`. Any later cargo-queue it starts skips the queue.
+  When launching a detached process that needs to queue after the original
+  command exits, have the launcher remove only `CARGO_QUEUE_HELD` from the
+  child's environment before spawning it, for example with Rust's
+  `Command::env_remove`. On macOS, going through `/usr/bin/env` also strips
+  `DYLD_*` variables. Keep `CARGO_QUEUE_HELD` for any child the queued command
+  waits for so that the child can use its ancestor's slot.
+- On macOS, `--background` starts the command through `taskpolicy -b`, which
+  strips `DYLD_*` variables. If `taskpolicy` cannot launch the command,
+  cargo-queue returns the status from `taskpolicy` (observed as 66 for a
+  missing or unstartable command). If the sandbox denies the priority
+  change, `taskpolicy` can return 70 before launching the command.
 
 ## Development
 

@@ -23,9 +23,11 @@ Usage:
 Waits for a lock in ~/.cache/cargo-queue (override with CARGO_QUEUE_DIR),
 then runs the command and releases the lock when it exits.
 The first form runs Cargo; the second runs any command, such as a script that
-calls Cargo itself. For another toolchain, write `cargo +nightly queue build`. --background lowers the command's priority: on macOS it
-runs under `taskpolicy -b` (efficiency cores and low I/O priority), which can
-make builds much slower; on Windows it uses the below-normal priority class.
+calls Cargo itself. For another toolchain, write `cargo +nightly queue build`.
+--background lowers the command's priority: on macOS it runs under
+`taskpolicy -b` (efficiency cores and low I/O priority), which strips
+`DYLD_*` variables and can make builds much slower. On Windows it uses the
+below-normal priority class.
 
 Only commands started through this wrapper queue; editors, rust-analyzer and
 plain `cargo` calls do not take the lock. A nested call inside a queued command
@@ -54,7 +56,8 @@ minute.
 
 Exit status: the command's own; 128+N if signal N ended it; 127 if it was not
 found; 126 if it could not be started; 2 for usage errors, including a
-+toolchain after `queue`; 1 for other errors.
++toolchain after `queue`; 1 for other errors. On macOS, `--background`
+returns `taskpolicy`'s status if it cannot start the command.
 ";
 
 /// Carries out the arguments after the program name and returns the exit
