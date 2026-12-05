@@ -61,13 +61,10 @@ mod tests {
         assert_eq!(incarnation(std::process::id()), first);
     }
 
-    /// The real reading. A sandbox may hide it on macOS; the systems in CI
-    /// show it.
+    /// Linux and Windows provide a reading. macOS checks it in `unix`.
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn the_system_reports_its_memory() {
-        let memory = memory();
-        if cfg!(any(target_os = "linux", windows)) {
-            assert_ne!(memory, Memory::Unknown);
-        }
+        assert_ne!(memory(), Memory::Unknown);
     }
 }

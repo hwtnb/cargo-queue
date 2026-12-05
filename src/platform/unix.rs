@@ -136,14 +136,20 @@ pub fn incarnation(pid: u32) -> Option<String> {
 /// free; the Codex sandbox hides both.
 #[cfg(target_os = "macos")]
 pub fn memory() -> Memory {
+    classify_macos_memory(
+        sysctl(c"kern.memorystatus_vm_pressure_level"),
+        // The free percentage that `memory_pressure` prints.
+        sysctl(c"kern.memorystatus_level"),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn classify_macos_memory(pressure: Option<libc::c_int>, free: Option<libc::c_int>) -> Memory {
     /// `kern.memorystatus_vm_pressure_level` when memory is not under
     /// pressure; 2 means warn and 4 critical.
     const NORMAL: libc::c_int = 1;
-    let (Some(pressure), Some(free)) = (
-        sysctl(c"kern.memorystatus_vm_pressure_level"),
-        // The free percentage that `memory_pressure` prints.
-        sysctl(c"kern.memorystatus_level").and_then(|free| u64::try_from(free).ok()),
-    ) else {
+    let (Some(pressure), Some(free)) = (pressure, free.and_then(|free| u64::try_from(free).ok()))
+    else {
         return Memory::Unknown;
     };
     if pressure == NORMAL {
@@ -284,6 +290,44 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_memory_is_spare_only_at_normal_pressure_with_a_quarter_free() {
+        assert_eq!(classify_macos_memory(Some(1), Some(25)), Memory::Spare);
+        assert_eq!(classify_macos_memory(Some(1), Some(24)), Memory::Tight);
+        assert_eq!(classify_macos_memory(Some(2), Some(50)), Memory::Tight);
+        assert_eq!(classify_macos_memory(Some(4), Some(50)), Memory::Tight);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_memory_is_unknown_without_both_readings() {
+        assert_eq!(classify_macos_memory(None, Some(50)), Memory::Unknown);
+        assert_eq!(classify_macos_memory(Some(1), None), Memory::Unknown);
+        assert_eq!(classify_macos_memory(Some(1), Some(-1)), Memory::Unknown);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_reports_its_memory() {
+        let reading = memory();
+        // Check the OS keys independently so a wrong key in memory() also
+        // fails the test. A sandbox may make the keys unreadable.
+        let status = Command::new("/usr/sbin/sysctl")
+            .args([
+                "-n",
+                "kern.memorystatus_vm_pressure_level",
+                "kern.memorystatus_level",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run sysctl");
+        if status.success() {
+            assert_ne!(reading, Memory::Unknown);
+        }
+    }
 
     #[test]
     fn a_process_that_exited_has_no_incarnation_before_it_is_reaped() {
