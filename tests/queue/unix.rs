@@ -2,19 +2,24 @@
 //! behavior of Unix systems.
 
 use std::fs::{self, Permissions};
+use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libtest_mimic::Trial;
 
-use crate::support::{Fixture, Run};
+use crate::child::ROLE;
+use crate::support::{Fixture, Run, TIMEOUT, child_exe, wait_until};
 
 pub fn trials() -> Vec<Trial> {
     trials![
+        an_exit_timeout_stops_the_command,
+        an_output_timeout_stops_the_pipe_holder,
         a_command_ended_by_a_signal_exits_with_128_plus_its_number,
         sigterm_reaches_the_command_and_the_lock_outlasts_it,
         a_signal_during_startup_never_leaves_the_command_running,
@@ -22,6 +27,116 @@ pub fn trials() -> Vec<Trial> {
         a_missing_lock_file_in_a_read_only_directory_is_explained,
         background,
     ]
+}
+
+/// Observes exit without reaping the group leader. Its PID cannot be reused
+/// while a later output timeout can still signal the group by that number.
+pub fn run_has_exited(pid: u32) -> bool {
+    // SAFETY: A zeroed siginfo_t is valid and lets us detect no status.
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    // SAFETY: `info` is writable and `pid` is the specific child we spawned.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &raw mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == 0 {
+        return info.si_signo == libc::SIGCHLD;
+    }
+    let error = io::Error::last_os_error();
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::Interrupted,
+        "poll cargo-queue: {error}"
+    );
+    false
+}
+
+pub fn kill_run_group(pid: u32) {
+    let pgid = libc::pid_t::try_from(pid).expect("a process group ID");
+    // SAFETY: Run started a group with this PID; its leader is still unreaped.
+    let result = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::ESRCH),
+            "kill cargo-queue group: {error}"
+        );
+    }
+}
+
+/// The connection stays open for the lifetime of the command. Closing the
+/// test end also releases the command if the test fails.
+pub fn hold_connection(path: &str) -> i32 {
+    let mut stream = UnixStream::connect(path).expect("connect to the test");
+    stream
+        .set_read_timeout(Some(TIMEOUT))
+        .expect("bound the role's lifetime");
+    println!("ready");
+    assert_eq!(stream.read(&mut [0]).expect("wait for the test"), 0);
+    0
+}
+
+#[expect(
+    clippy::zombie_processes,
+    reason = "the pipe holder must outlive this command"
+)]
+pub fn leave_stdout_open(path: &str) -> i32 {
+    Command::new(child_exe())
+        .env(ROLE, "hold-connection")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the pipe holder");
+    0
+}
+
+fn run_with_liveness_connection(fixture: &Fixture, role: &str) -> (Run, UnixStream) {
+    let path = fixture.path("alive");
+    let listener = UnixListener::bind(&path).expect("listen for the command");
+    let mut run = fixture.start_child(role, &[path.to_str().expect("a UTF-8 path")]);
+    assert_eq!(run.stdout_line(), "ready");
+    let (stream, _) = listener.accept().expect("accept the command's connection");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("bound the cleanup check");
+    (run, stream)
+}
+
+fn an_exit_timeout_stops_the_command() {
+    let fixture = Fixture::new();
+    let (run, mut liveness) = run_with_liveness_connection(&fixture, "hold-connection");
+    let pid = run.pid();
+    let result = run.finish_with_timeout(Duration::ZERO);
+    assert_eq!(result.err().as_deref(), Some("cargo-queue did not finish"));
+    assert!(!is_alive(&pid.to_string()), "cargo-queue was not reaped");
+    assert_eq!(liveness.read(&mut [0]).expect("the command should stop"), 0);
+}
+
+fn an_output_timeout_stops_the_pipe_holder() {
+    let fixture = Fixture::new();
+    let (run, mut liveness) = run_with_liveness_connection(&fixture, "leave-stdout-open");
+    let pid = run.pid();
+    assert!(wait_until(Instant::now() + TIMEOUT, || run_has_exited(pid)));
+
+    let result = run.finish_with_timeout(Duration::from_millis(100));
+    assert_eq!(
+        result.err().as_deref(),
+        Some("cargo-queue stdout stayed open after exit")
+    );
+    assert!(!is_alive(&pid.to_string()), "cargo-queue was not reaped");
+    assert_eq!(
+        liveness
+            .read(&mut [0])
+            .expect("the pipe holder should stop"),
+        0
+    );
 }
 
 pub fn kill(pid: u32) {

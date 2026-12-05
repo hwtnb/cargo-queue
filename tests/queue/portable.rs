@@ -13,6 +13,7 @@ use crate::support::{Fixture, ReadOnly, Run, TIMEOUT, child_exe, wait_for_exit};
 
 pub fn trials() -> Vec<Trial> {
     trials![
+        finish_reports_output_read_errors,
         runs_wait_for_the_holder_and_name_it,
         a_waiter_runs_with_stderr_closed,
         the_holder_note_is_cleared_afterwards,
@@ -33,6 +34,21 @@ pub fn trials() -> Vec<Trial> {
         setup_takes_a_number_of_slots,
         setup_sets_the_slots_and_runs_nothing,
     ]
+}
+
+fn finish_reports_output_read_errors() {
+    for stream in ["stdout", "stderr"] {
+        let fixture = Fixture::new();
+        let result = fixture
+            .start_child("write-invalid-utf8", &[stream])
+            .finish_with_timeout(TIMEOUT);
+        let error = result.err().expect("invalid UTF-8 must fail the read");
+        assert!(
+            error.starts_with(&format!("read cargo-queue {stream}: ")),
+            "{error}"
+        );
+        assert!(error.contains("UTF-8"), "{error}");
+    }
 }
 
 fn runs_wait_for_the_holder_and_name_it() {

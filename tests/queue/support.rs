@@ -3,7 +3,9 @@
 
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -129,12 +131,14 @@ fn set_readonly(path: &Path, readonly: bool) {
 pub struct Run {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: Receiver<String>,
-    stderr: Receiver<String>,
+    stdout: Output,
+    stderr: Output,
 }
 
 impl Run {
     pub fn start(mut command: Command) -> Self {
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -142,8 +146,8 @@ impl Run {
             .spawn()
             .expect("start cargo-queue");
         let stdin = child.stdin.take();
-        let stdout = lines(child.stdout.take().expect("piped stdout"));
-        let stderr = lines(child.stderr.take().expect("piped stderr"));
+        let stdout = Output::read(child.stdout.take().expect("piped stdout"));
+        let stderr = Output::read(child.stderr.take().expect("piped stderr"));
         Self {
             child,
             stdin,
@@ -157,11 +161,11 @@ impl Run {
     }
 
     pub fn stdout_line(&mut self) -> String {
-        self.stdout.recv_timeout(TIMEOUT).expect("a line on stdout")
+        self.stdout.line().expect("a line on stdout")
     }
 
     pub fn stderr_line(&mut self) -> String {
-        self.stderr.recv_timeout(TIMEOUT).expect("a line on stderr")
+        self.stderr.line().expect("a line on stderr")
     }
 
     /// Closes stdin, which lets a `hold` command finish.
@@ -170,24 +174,81 @@ impl Run {
     }
 
     /// Waits for the run to end and returns its status and remaining output.
-    pub fn finish(mut self) -> Finished {
+    pub fn finish(self) -> Finished {
+        self.finish_with_timeout(TIMEOUT)
+            .unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    pub fn finish_with_timeout(mut self, timeout: Duration) -> Result<Finished, String> {
+        let deadline = Instant::now() + timeout;
         self.release();
-        Finished {
-            status: wait_for_exit(&mut self.child),
-            stdout: self.stdout.iter().collect(),
-            stderr: self.stderr.iter().collect(),
+        if !wait_until(deadline, || {
+            #[cfg(unix)]
+            {
+                crate::os::run_has_exited(self.child.id())
+            }
+            #[cfg(windows)]
+            {
+                self.child.try_wait().expect("poll cargo-queue").is_some()
+            }
+        }) {
+            stop_run(&mut self.child);
+            self.child.wait().expect("reap cargo-queue");
+            return Err("cargo-queue did not finish".to_owned());
+        }
+        let stdout = self.stdout.drain_until(deadline);
+        let stderr = self.stderr.drain_until(deadline);
+        if matches!(stdout, Err(OutputError::Timeout))
+            || matches!(stderr, Err(OutputError::Timeout))
+        {
+            stop_run(&mut self.child);
+        }
+        let status = self.child.wait().expect("reap cargo-queue");
+        match (stdout, stderr) {
+            (Ok(stdout), Ok(stderr)) => Ok(Finished {
+                status,
+                stdout,
+                stderr,
+            }),
+            (Err(stdout), Ok(_)) => Err(stdout.message("stdout")),
+            (Ok(_), Err(stderr)) => Err(stderr.message("stderr")),
+            (Err(stdout), Err(stderr)) => Err(format!(
+                "{}; {}",
+                stdout.message("stdout"),
+                stderr.message("stderr")
+            )),
         }
     }
 }
 
+fn stop_run(child: &mut Child) {
+    #[cfg(unix)]
+    crate::os::kill_run_group(child.id());
+    #[cfg(windows)]
+    child.kill().expect("kill cargo-queue");
+}
+
 pub fn wait_for_exit(child: &mut Child) -> ExitStatus {
-    let deadline = Instant::now() + TIMEOUT;
+    if !wait_until(Instant::now() + TIMEOUT, || {
+        child.try_wait().expect("poll cargo-queue").is_some()
+    }) {
+        child.kill().expect("kill cargo-queue after timeout");
+        child.wait().expect("reap cargo-queue after timeout");
+        panic!("cargo-queue did not finish");
+    }
+    child.wait().expect("reap cargo-queue")
+}
+
+pub fn wait_until(deadline: Instant, mut ready: impl FnMut() -> bool) -> bool {
     loop {
-        if let Some(status) = child.try_wait().expect("poll cargo-queue") {
-            return status;
+        if ready() {
+            return true;
         }
-        assert!(Instant::now() < deadline, "cargo-queue did not finish");
-        thread::sleep(Duration::from_millis(10));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 
@@ -197,15 +258,63 @@ pub struct Finished {
     pub stderr: Vec<String>,
 }
 
-fn lines(stream: impl Read + Send + 'static) -> Receiver<String> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stream).lines() {
-            let Ok(line) = line else { break };
-            if sender.send(line).is_err() {
-                break;
-            }
+struct Output {
+    lines: Receiver<String>,
+    done: Receiver<io::Result<()>>,
+}
+
+enum OutputError {
+    Timeout,
+    Read(io::Error),
+}
+
+impl OutputError {
+    fn message(&self, stream: &str) -> String {
+        match self {
+            Self::Timeout => format!("cargo-queue {stream} stayed open after exit"),
+            Self::Read(error) => format!("read cargo-queue {stream}: {error}"),
         }
-    });
-    receiver
+    }
+}
+
+impl Output {
+    fn read(stream: impl Read + Send + 'static) -> Self {
+        let (send_line, lines) = mpsc::channel();
+        let (send_done, done) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stream).lines() {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(error) => {
+                        let _ = send_done.send(Err(error));
+                        return;
+                    }
+                };
+                if send_line.send(line).is_err() {
+                    return;
+                }
+            }
+            drop(send_line);
+            let _ = send_done.send(Ok(()));
+        });
+        Self { lines, done }
+    }
+
+    fn line(&self) -> Result<String, mpsc::RecvTimeoutError> {
+        self.lines.recv_timeout(TIMEOUT)
+    }
+
+    fn drain_until(self, deadline: Instant) -> Result<Vec<String>, OutputError> {
+        // EOF is signaled separately, so a stream with buffered lines can be
+        // recognized as closed even after waiting on the other stream.
+        match self
+            .done
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(Ok(())) => Ok(self.lines.into_iter().collect()),
+            Ok(Err(error)) => Err(OutputError::Read(error)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(OutputError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("output reader stopped before EOF"),
+        }
+    }
 }

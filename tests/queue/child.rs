@@ -36,7 +36,21 @@ pub fn run_if_requested() {
             print!("{}", fs::read_to_string(&args[0]).expect("read the file"));
             0
         }
+        "write-invalid-utf8" => {
+            let bytes = b"\xff\n";
+            let result = match args[0].as_str() {
+                "stdout" => io::stdout().write_all(bytes),
+                "stderr" => io::stderr().write_all(bytes),
+                stream => panic!("unknown output stream {stream}"),
+            };
+            result.expect("write invalid UTF-8 to the pipe");
+            0
+        }
         "leave-behind" => leave_behind(),
+        #[cfg(unix)]
+        "hold-connection" => crate::os::hold_connection(&args[0]),
+        #[cfg(unix)]
+        "leave-stdout-open" => crate::os::leave_stdout_open(&args[0]),
         "sleep" => {
             thread::sleep(Duration::from_secs(30));
             0
