@@ -115,6 +115,11 @@ a new run would wait (memory is under pressure)
 
 The last line is true for that moment only; nothing is reserved. When another
 run holds `gate.lock` just then, it says that a new run cannot be judged.
+Before the queue is set up, `--status` ends with this message.
+
+```text
+a new run would start if it can create the queue's files; where it cannot, run `cargo-queue --setup` outside the sandbox first
+```
 
 A command holds its slot until it exits, whether or not it is building at the
 time. Give the second form only commands that do little besides run Cargo. In

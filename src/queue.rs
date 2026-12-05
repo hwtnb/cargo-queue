@@ -296,7 +296,9 @@ impl Queue {
             Memory::Unknown => "memory: unavailable",
         };
         let verdict = match self.inspect(&mut lines, ramp_up, memory)? {
-            Inspection::NotSetUp => "would set the queue up with one slot and start".to_owned(),
+            Inspection::NotSetUp => "would start if it can create the queue's files; \
+                where it cannot, run `cargo-queue --setup` outside the sandbox first"
+                .to_owned(),
             Inspection::Busy => "cannot be judged now: another run holds gate.lock".to_owned(),
             Inspection::Judged(None) => "would start".to_owned(),
             Inspection::Judged(Some(Reason::Full)) => "would wait for a free slot".to_owned(),
@@ -1053,7 +1055,8 @@ mod tests {
             report(Memory::Unknown),
             format!(
                 "{at}\nmemory: unavailable\n\
-                 a new run would set the queue up with one slot and start"
+                 a new run would start if it can create the queue's files; \
+                 where it cannot, run `cargo-queue --setup` outside the sandbox first"
             )
         );
         assert!(!queue.dir.exists(), "status creates nothing");

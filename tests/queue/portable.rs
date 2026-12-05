@@ -305,7 +305,10 @@ fn status_shows_the_queue_and_changes_nothing() {
     assert_eq!(fresh.stdout[0], at);
     assert_eq!(
         fresh.stdout.last().map(String::as_str),
-        Some("a new run would set the queue up with one slot and start")
+        Some(
+            "a new run would start if it can create the queue's files; \
+             where it cannot, run `cargo-queue --setup` outside the sandbox first"
+        )
     );
     assert!(!fixture.lock().exists(), "status creates nothing");
 
