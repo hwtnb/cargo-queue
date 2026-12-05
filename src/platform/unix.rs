@@ -61,13 +61,59 @@ pub fn exit_code(status: ExitStatus) -> i32 {
     })
 }
 
-/// Runs the program under `taskpolicy -b`: efficiency cores and low I/O
-/// priority.
+/// Starts the program directly and lowers its priority in the child.
 #[cfg(target_os = "macos")]
 pub fn background(program: OsString) -> Result<Command, Failure> {
-    let mut command = Command::new("taskpolicy");
-    command.arg("-b").arg(program);
+    let mut command = Command::new(program);
+    // SAFETY: The hook only calls into the kernel and uses stack and static
+    // data. It does not allocate or acquire locks after the fork.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG) != 0 {
+                warn_priority_unchanged(libc::STDERR_FILENO);
+            }
+            Ok(())
+        });
+    }
     Ok(command)
+}
+
+#[cfg(target_os = "macos")]
+fn warn_priority_unchanged(fd: c_int) {
+    const WARNING: &[u8] = b"cargo-queue: warning: cannot lower the priority; \
+        the command runs at normal priority\n";
+    let mut output = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // Skip an already-full pipe. A concurrent writer can still fill it
+    // between poll and write.
+    // SAFETY: poll is async-signal-safe and receives one writable pollfd.
+    let ready = unsafe { libc::poll(&mut output, 1, 0) };
+    if ready != 1
+        || output.revents & libc::POLLOUT == 0
+        || output.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+    {
+        return;
+    }
+
+    let ignore = libc::sigaction {
+        sa_sigaction: libc::SIG_IGN,
+        sa_mask: 0,
+        sa_flags: 0,
+    };
+    let mut previous = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // Rust resets SIGPIPE before the hook. Ignore it during this write so
+    // a closed stderr reader cannot stop the command from starting.
+    // SAFETY: The first sigaction fills `previous` on success, and write
+    // reads only the bytes in WARNING. Both calls are async-signal-safe.
+    unsafe {
+        if libc::sigaction(libc::SIGPIPE, &ignore, previous.as_mut_ptr()) == 0 {
+            libc::write(fd, WARNING.as_ptr().cast(), WARNING.len());
+            libc::sigaction(libc::SIGPIPE, previous.as_ptr(), std::ptr::null_mut());
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -281,6 +327,101 @@ mod linux {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn memory() -> Memory {
     Memory::Unknown
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod priority_warning_tests {
+    use std::io::{self, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::warn_priority_unchanged;
+
+    fn command_with_warning(program: &str) -> Command {
+        let mut command = Command::new(program);
+        // SAFETY: The hook uses only async-signal-safe operations. Running
+        // it in a child keeps its SIGPIPE changes out of the test harness.
+        unsafe {
+            command.pre_exec(|| {
+                warn_priority_unchanged(libc::STDERR_FILENO);
+                Ok(())
+            });
+        }
+        command
+    }
+
+    #[test]
+    fn warns_when_stderr_is_writable() {
+        let output = command_with_warning("/usr/bin/true")
+            .output()
+            .expect("run the command");
+        assert!(output.status.success());
+        assert_eq!(
+            output.stderr.as_slice(),
+            b"cargo-queue: warning: cannot lower the priority; the command runs at normal priority\n"
+        );
+    }
+
+    #[test]
+    fn a_closed_stderr_reader_does_not_stop_the_command() {
+        let (reader, writer) = io::pipe().expect("create stderr pipe");
+        drop(reader);
+        let status = command_with_warning("/usr/bin/true")
+            .stderr(writer)
+            .status()
+            .expect("run the command");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn a_full_stderr_pipe_does_not_delay_the_command() {
+        let (reader, mut writer) = io::pipe().expect("create stderr pipe");
+        let fd = writer.as_raw_fd();
+        // SAFETY: The test owns both pipe ends, and fd is the open writer.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(flags, -1, "{}", io::Error::last_os_error());
+        // SAFETY: fd stays open and F_SETFL takes integer flags.
+        let set = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        assert_eq!(set, 0, "{}", io::Error::last_os_error());
+        let error = io::copy(&mut io::repeat(0), &mut writer).expect_err("fill stderr pipe");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let error = writer.write(&[0]).expect_err("stderr pipe is full");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        // SAFETY: fd is still open and flags came from F_GETFL on it.
+        let restored = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+        assert_eq!(restored, 0, "{}", io::Error::last_os_error());
+
+        let (send, receive) = mpsc::channel();
+        let launch = thread::spawn(move || {
+            let status = command_with_warning("/usr/bin/true")
+                .stderr(writer)
+                .status();
+            send.send(status).expect("report the command's status");
+        });
+        let result = receive.recv_timeout(Duration::from_secs(10));
+        // Close the reader before joining so a blocked write can finish if
+        // the test fails.
+        drop(reader);
+        launch.join().expect("join the launcher");
+        let status = result
+            .expect("command exited without draining stderr")
+            .expect("run the command");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn restores_sigpipe_before_starting_the_command() {
+        let output = command_with_warning("/bin/sh")
+            .args(["-c", "exec /bin/kill -s PIPE \"$$\""])
+            .output()
+            .expect("run the command");
+        assert!(!output.stderr.is_empty(), "the warning must be written");
+        assert_eq!(output.status.signal(), Some(libc::SIGPIPE));
+    }
 }
 
 /// Only these systems tell a process that has exited from a running one.

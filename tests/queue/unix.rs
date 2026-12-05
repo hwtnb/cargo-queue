@@ -19,7 +19,7 @@ use crate::child::ROLE;
 use crate::support::{Fixture, Run, TIMEOUT, child_exe, wait_until};
 
 pub fn trials() -> Vec<Trial> {
-    trials![
+    let trials = trials![
         an_exit_timeout_stops_the_command,
         an_output_timeout_stops_the_pipe_holder,
         the_command_receives_non_utf8_arguments,
@@ -29,7 +29,16 @@ pub fn trials() -> Vec<Trial> {
         a_stopped_command_keeps_the_lock,
         a_missing_lock_file_in_a_read_only_directory_is_explained,
         background,
-    ]
+    ];
+    #[cfg(target_os = "macos")]
+    let trials = trials
+        .into_iter()
+        .chain(trials![
+            background_inherits_dyld_environment,
+            background_preserves_exit_codes,
+        ])
+        .collect();
+    trials
 }
 
 /// Observes exit without reaping the group leader. Its PID cannot be reused
@@ -293,7 +302,7 @@ impl Drop for Sealed {
 #[cfg(target_os = "macos")]
 fn background() {
     let fixture = Fixture::new();
-    // The scheduling priority `ps` shows drops under `taskpolicy -b`.
+    // The scheduling priority `ps` shows drops at background priority.
     let priority = |options: &[&str]| {
         let script = ["--", "sh", "-c", "ps -o pri= -p $$"];
         let run = fixture.start(&[options, &script].concat()).finish();
@@ -306,6 +315,35 @@ fn background() {
     let normal = priority(&[]);
     let background = priority(&["--background"]);
     assert!(background < normal, "{background} is not below {normal}");
+}
+
+#[cfg(target_os = "macos")]
+fn background_inherits_dyld_environment() {
+    let fixture = Fixture::new();
+    let exe = child_exe();
+    let key = "DYLD_FALLBACK_LIBRARY_PATH";
+    let value = fixture.path("fallback-libraries");
+    let mut command = fixture.cargo_queue(&["--background", "--", &exe, key]);
+    command.env(ROLE, "print-env").env(key, &value);
+    let run = Run::start(command).finish();
+    assert!(run.status.success(), "{:?}", run.stderr);
+    assert_eq!(run.stdout, [value.to_str().expect("a UTF-8 path")]);
+}
+
+#[cfg(target_os = "macos")]
+fn background_preserves_exit_codes() {
+    let fixture = Fixture::new();
+    let exe = child_exe();
+    let mut command = fixture.cargo_queue(&["--background", "--", &exe, "7"]);
+    command.env(ROLE, "exit");
+    let run = Run::start(command).finish();
+    assert_eq!(run.status.code(), Some(7), "{:?}", run.stderr);
+
+    // The fixture has a queue directory and no file named `missing`.
+    for (program, expected) in [("./missing", 127), ("./queue", 126)] {
+        let run = fixture.start(&["--background", "--", program]).finish();
+        assert_eq!(run.status.code(), Some(expected), "{:?}", run.stderr);
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

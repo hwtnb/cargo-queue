@@ -137,7 +137,7 @@ when it is short and does little besides run Cargo."
 
 | Name | Effect |
 |---|---|
-| `--background` | Lowers the command's priority. On macOS it runs under `taskpolicy -b`, on efficiency cores with low I/O priority, which can make builds much slower. On Windows it uses the below-normal priority class. Other systems reject it. |
+| `--background` | Lowers the command's priority. On macOS it applies background priority directly (efficiency cores on Apple silicon and low I/O priority), which can make builds much slower; if macOS denies the change (as in some sandboxes), cargo-queue warns on stderr and runs the command without lowering its priority. On Windows it uses the below-normal priority class. Other systems reject it. |
 | `CARGO_QUEUE_DIR` | The directory that holds the queue's files. Defaults to `~/.cache/cargo-queue`. To share a custom queue across projects, use the same absolute path, for example `CARGO_QUEUE_DIR=/path/to/shared-queue`. |
 | `--setup [<slots>]` | Gives the queue that many slots, one without a number, and runs nothing. |
 | `--status` | Prints the slots, the memory check and what a new run would do. Creates and changes nothing. |
@@ -149,8 +149,8 @@ when it is short and does little besides run Cargo."
 |---|---|
 | The command's own | The command exited normally. |
 | 128 + N | Signal N ended the command (Unix). |
-| 127 | The command was not found. For macOS `--background`, see Limitations. |
-| 126 | The command could not be started. For macOS `--background`, see Limitations. |
+| 127 | The command was not found. |
+| 126 | The command could not be started. |
 | 2 | The arguments name no command, put a `+toolchain` after `queue`, give `--setup` something other than a number from 1 up, add arguments after `--status` or the slot count, or ask for something this system does not support. |
 | 1 | Another error, such as a lock file that cannot be created, a `--setup` that would remove a slot in use, or `--status`, `--help` or `--version` whose output could not be written. |
 
@@ -174,8 +174,7 @@ The first line is for other runs: the pid, a word identifying the process
 when the OS can distinguish it from others with the same pid, and the start
 of the run in seconds since the Unix epoch. The second line is
 what waiting runs print: the command as it was given, so Cargo appears as
-`cargo`, whichever toolchain's binary runs, and a `--background` run appears
-without the `taskpolicy` it runs under. Control characters in the displayed
+`cargo`, whichever toolchain's binary runs. Control characters in the displayed
 directory and command become spaces. On Linux, macOS and Windows, a note
 counts only while the process that wrote it is running. Other Unix systems
 check only whether the pid exists. The note lives in its own file because a
@@ -239,11 +238,6 @@ shows as "another build".
   `Command::env_remove`. On macOS, going through `/usr/bin/env` also strips
   `DYLD_*` variables. Keep `CARGO_QUEUE_HELD` for any child the queued command
   waits for so that the child can use its ancestor's slot.
-- On macOS, `--background` starts the command through `taskpolicy -b`, which
-  strips `DYLD_*` variables. If `taskpolicy` cannot launch the command,
-  cargo-queue returns the status from `taskpolicy` (observed as 66 for a
-  missing or unstartable command). If the sandbox denies the priority
-  change, `taskpolicy` can return 70 before launching the command.
 
 ## Development
 
