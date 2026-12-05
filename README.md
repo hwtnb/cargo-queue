@@ -146,7 +146,11 @@ when it is short and does little besides run Cargo."
 | 127 | The command was not found. |
 | 126 | The command could not be started. |
 | 2 | The arguments name no command, put a `+toolchain` after `queue`, give `--setup` something other than a number from 1 up, add arguments after `--status` or the slot count, or ask for something this system does not support. |
-| 1 | Another error, such as a lock file that cannot be created or a `--setup` that would remove a slot in use. |
+| 1 | Another error, such as a lock file that cannot be created, a `--setup` that would remove a slot in use, or `--status`, `--help` or `--version` whose output could not be written. |
+
+cargo-queue keeps going when it cannot write a notice or diagnostic to
+stderr. A completed `--setup` returns 0 even if it cannot write the
+confirmation to stdout. Queued commands handle their own output.
 
 ## How it works
 

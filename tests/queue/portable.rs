@@ -1,16 +1,20 @@
 //! Behavior that is the same on every system.
 
 use std::fs;
+use std::io::{self, BufRead, BufReader};
+use std::sync::mpsc;
+use std::thread;
 
 use libtest_mimic::Trial;
 
 use crate::child::ROLE;
 use crate::os;
-use crate::support::{Fixture, ReadOnly, Run, child_exe};
+use crate::support::{Fixture, ReadOnly, Run, TIMEOUT, child_exe, wait_for_exit};
 
 pub fn trials() -> Vec<Trial> {
     trials![
         runs_wait_for_the_holder_and_name_it,
+        a_waiter_runs_with_stderr_closed,
         the_holder_note_is_cleared_afterwards,
         a_nested_run_does_not_wait,
         the_command_sees_the_lock_as_held,
@@ -21,6 +25,8 @@ pub fn trials() -> Vec<Trial> {
         the_note_names_cargo_without_its_path,
         the_command_form_skips_the_subcommand_name,
         help_version_and_usage_errors,
+        admin_commands_with_stdout_closed,
+        errors_keep_their_exit_code_with_stderr_closed,
         status_shows_the_queue_and_changes_nothing,
         status_and_setup_reject_trailing_arguments,
         setup_takes_a_number_of_slots,
@@ -53,6 +59,33 @@ fn runs_wait_for_the_holder_and_name_it() {
         waited.stderr
     );
     assert_eq!(fixture.read("log"), "first\nsecond\n");
+}
+
+fn a_waiter_runs_with_stderr_closed() {
+    let fixture = Fixture::new();
+    let (holder, _) = fixture.hold(&[]);
+    let (reader, writer) = io::pipe().expect("create a stderr pipe");
+    let mut waiter = fixture
+        .child("append", &["log", "ran", "7"])
+        .stderr(writer)
+        .spawn()
+        .expect("start the waiter");
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let line = BufReader::new(reader).lines().next();
+        // The reader has closed before the holder is released.
+        let _ = send.send(line);
+    });
+    let line = receive
+        .recv_timeout(TIMEOUT)
+        .expect("receive the waiting notice")
+        .expect("a waiting notice")
+        .expect("read the waiting notice");
+    assert!(line.starts_with("cargo-queue: waiting for "), "{line}");
+
+    assert!(holder.finish().status.success());
+    assert_eq!(wait_for_exit(&mut waiter).code(), Some(7));
+    assert_eq!(fixture.read("log"), "ran\n");
 }
 
 fn the_holder_note_is_cleared_afterwards() {
@@ -216,6 +249,52 @@ fn help_version_and_usage_errors() {
         !fixture.lock().exists(),
         "no lock is taken without a command"
     );
+}
+
+fn admin_commands_with_stdout_closed() {
+    let fixture = Fixture::new();
+    for args in [&["--status"][..], &["--help"], &["--version"]] {
+        let (reader, writer) = io::pipe().expect("create a stdout pipe");
+        drop(reader);
+        let output = fixture
+            .cargo_queue(args)
+            .stdout(writer)
+            .output()
+            .expect("run with stdout closed");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.starts_with("cargo-queue: "), "{args:?}: {stderr}");
+    }
+    assert!(!fixture.lock().exists());
+
+    let (reader, writer) = io::pipe().expect("create a stdout pipe");
+    drop(reader);
+    let output = fixture
+        .cargo_queue(&["--setup", "2"])
+        .stdout(writer)
+        .output()
+        .expect("set up with stdout closed");
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+    assert!(fixture.lock().exists());
+    assert!(fixture.path("queue/2.lock").exists());
+}
+
+fn errors_keep_their_exit_code_with_stderr_closed() {
+    let fixture = Fixture::new();
+    for (args, code) in [
+        (&[][..], 2),
+        (&["--status", "test"][..], 2),
+        (&["--", "cargo-queue-test-no-such-command"][..], 127),
+    ] {
+        let (reader, writer) = io::pipe().expect("create a stderr pipe");
+        drop(reader);
+        let output = fixture
+            .cargo_queue(args)
+            .stderr(writer)
+            .output()
+            .expect("run with stderr closed");
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+    }
 }
 
 fn status_shows_the_queue_and_changes_nothing() {

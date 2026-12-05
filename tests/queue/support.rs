@@ -172,19 +172,22 @@ impl Run {
     /// Waits for the run to end and returns its status and remaining output.
     pub fn finish(mut self) -> Finished {
         self.release();
-        let deadline = Instant::now() + TIMEOUT;
-        let status = loop {
-            if let Some(status) = self.child.try_wait().expect("poll cargo-queue") {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "cargo-queue did not finish");
-            thread::sleep(Duration::from_millis(10));
-        };
         Finished {
-            status,
+            status: wait_for_exit(&mut self.child),
             stdout: self.stdout.iter().collect(),
             stderr: self.stderr.iter().collect(),
         }
+    }
+}
+
+pub fn wait_for_exit(child: &mut Child) -> ExitStatus {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll cargo-queue") {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "cargo-queue did not finish");
+        thread::sleep(Duration::from_millis(10));
     }
 }
 

@@ -151,7 +151,7 @@ impl Queue {
     /// then notes `name` for the runs that queue behind this one.
     pub fn wait_for_turn(&self, name: &str) -> io::Result<Turn> {
         self.wait(name, &Timing::REAL, platform::memory, |message| {
-            eprintln!("cargo-queue: {message}");
+            let _ = writeln!(io::stderr().lock(), "cargo-queue: {message}");
         })
     }
 

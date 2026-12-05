@@ -4,7 +4,7 @@
 //! runs on after the lock is released.
 
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::process::ExitStatus;
 use std::ptr;
 
@@ -37,7 +37,10 @@ impl Supervision {
     pub fn start() -> io::Result<Self> {
         if let Err(error) = end_children_with_this_process() {
             // Cargo treats its own job object as best effort too.
-            eprintln!("cargo-queue: warning: the command may outlive cargo-queue ({error})");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "cargo-queue: warning: the command may outlive cargo-queue ({error})"
+            );
         }
         Ok(Self {
             ctrl_c: ctrl_c()?,

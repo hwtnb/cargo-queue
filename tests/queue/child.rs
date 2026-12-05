@@ -20,7 +20,8 @@ pub fn run_if_requested() {
         "hold" => hold(&args),
         "append" => {
             append(&args[0], &args[1]);
-            0
+            args.get(2)
+                .map_or(0, |code| code.parse().expect("an exit code"))
         }
         "exit" => args[0].parse().expect("an exit code"),
         "print-args" => {

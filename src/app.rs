@@ -2,6 +2,8 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::fmt;
+use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::process;
 
@@ -59,19 +61,15 @@ found; 126 if it could not be started; 2 for usage errors, including a
 /// code. Everything that cleans up on drop is gone when this returns.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     let outcome = match cli::parse(args) {
-        Ok(Invocation::Help) => {
-            print!("{HELP}");
-            Ok(0)
-        }
+        Ok(Invocation::Help) => print_stdout(format_args!("{HELP}")),
         Ok(Invocation::Version) => {
-            println!("cargo-queue {}", env!("CARGO_PKG_VERSION"));
-            Ok(0)
+            print_stdout(format_args!("cargo-queue {}\n", env!("CARGO_PKG_VERSION")))
         }
         Ok(Invocation::Setup(slots)) => set_up(slots),
         Ok(Invocation::Status) => status(),
         Ok(Invocation::Run(request)) => queue_and_run(request),
         Err(UsageError::NoCommand) => {
-            eprint!("{HELP}");
+            let _ = write!(io::stderr().lock(), "{HELP}");
             return Failure::USAGE;
         }
         Err(UsageError::Slots(slots)) => Err(Failure::new(
@@ -107,7 +105,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
         }
     };
     outcome.unwrap_or_else(|failure| {
-        eprintln!("cargo-queue: {failure}");
+        let _ = writeln!(io::stderr().lock(), "cargo-queue: {failure}");
         failure.code
     })
 }
@@ -116,12 +114,21 @@ fn set_up(slots: NonZeroU32) -> Result<i32, Failure> {
     let queue = Queue::from_env()?;
     queue.set_up(slots)?;
     let noun = if slots.get() == 1 { "slot" } else { "slots" };
-    println!("cargo-queue: {} has {slots} {noun}", queue.dir().display());
+    let _ = print_stdout(format_args!(
+        "cargo-queue: {} has {slots} {noun}\n",
+        queue.dir().display()
+    ));
     Ok(0)
 }
 
 fn status() -> Result<i32, Failure> {
-    println!("{}", Queue::from_env()?.status()?);
+    print_stdout(format_args!("{}\n", Queue::from_env()?.status()?))
+}
+
+fn print_stdout(message: fmt::Arguments<'_>) -> Result<i32, Failure> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_fmt(message)?;
+    stdout.flush()?;
     Ok(0)
 }
 
