@@ -81,6 +81,23 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
                 slots.display()
             ),
         )),
+        Err(UsageError::TrailingArgument { option, argument }) => {
+            let mut escaped = String::new();
+            for character in argument.to_string_lossy().chars() {
+                if character.is_control() {
+                    escaped.extend(character.escape_default());
+                } else {
+                    escaped.push(character);
+                }
+            }
+            Err(Failure::new(
+                Failure::USAGE,
+                format!(
+                    "{} takes no further arguments; `{escaped}` was not run",
+                    option.display()
+                ),
+            ))
+        }
         Err(UsageError::Toolchain(toolchain)) => {
             let toolchain = toolchain.display();
             Err(Failure::new(

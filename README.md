@@ -70,6 +70,10 @@ that calls Cargo itself. cargo-queue reads its own options only before the
 command; everything from the first other argument on is passed through
 unchanged, so `cargo queue test --help` shows Cargo's help.
 
+`--status` takes no arguments, and `--setup` takes only an optional slot
+count. For example, `cargo queue --status test` exits with status 2 and reports
+that `test` was not run.
+
 To use another toolchain, name it before `queue`, as in
 `cargo +nightly queue build`. rustup reads `+toolchain` only as Cargo's first
 argument, so cargo-queue rejects `cargo queue +nightly build` without waiting.
@@ -141,7 +145,7 @@ when it is short and does little besides run Cargo."
 | 128 + N | Signal N ended the command (Unix). |
 | 127 | The command was not found. |
 | 126 | The command could not be started. |
-| 2 | The arguments name no command, put a `+toolchain` after `queue`, give `--setup` something other than a number from 1 up, or ask for something this system does not support. |
+| 2 | The arguments name no command, put a `+toolchain` after `queue`, give `--setup` something other than a number from 1 up, add arguments after `--status` or the slot count, or ask for something this system does not support. |
 | 1 | Another error, such as a lock file that cannot be created or a `--setup` that would remove a slot in use. |
 
 ## How it works

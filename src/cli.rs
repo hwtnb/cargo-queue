@@ -49,6 +49,11 @@ pub enum UsageError {
     NoCommand,
     /// What follows `--setup` is not a number of slots.
     Slots(OsString),
+    /// An argument after a complete `--status` or `--setup` invocation.
+    TrailingArgument {
+        option: OsString,
+        argument: OsString,
+    },
     /// A `+toolchain` after `queue`. Only rustup's `cargo` understands it,
     /// and only as its own first argument.
     Toolchain(OsString),
@@ -67,18 +72,25 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             }
             Some("-h" | "--help") => return Ok(Invocation::Help),
             Some("-V" | "--version") => return Ok(Invocation::Version),
-            Some("--status") => return Ok(Invocation::Status),
-            Some("--setup") => {
-                let slots = match args.next() {
-                    None => NonZeroU32::MIN,
-                    Some(slots) => slots
-                        .to_str()
-                        .and_then(|slots| slots.parse().ok())
-                        .ok_or(UsageError::Slots(slots))?,
+            Some(option @ ("--status" | "--setup")) => {
+                let invocation = if option == "--setup" {
+                    let slots = match args.next() {
+                        None => NonZeroU32::MIN,
+                        Some(slots) => slots
+                            .to_str()
+                            .and_then(|slots| slots.parse().ok())
+                            .ok_or(UsageError::Slots(slots))?,
+                    };
+                    Invocation::Setup(slots)
+                } else {
+                    Invocation::Status
                 };
                 return match args.next() {
-                    None => Ok(Invocation::Setup(slots)),
-                    Some(_) => Err(UsageError::NoCommand),
+                    None => Ok(invocation),
+                    Some(argument) => Err(UsageError::TrailingArgument {
+                        option: arg,
+                        argument,
+                    }),
                 };
             }
             Some("--") => (
@@ -169,11 +181,27 @@ mod tests {
             (&["--background", "--help"], Ok(Help)),
             (&["--status"], Ok(Status)),
             (&["queue", "--status"], Ok(Status)),
+            (&["--background", "--status"], Ok(Status)),
+            (&["--help", "test"], Ok(Help)),
+            (&["--version", "test"], Ok(Version)),
             (&["--setup"], setup(1)),
             (&["queue", "--setup", "3"], setup(3)),
             (&["--setup", "0"], Err(UsageError::Slots("0".into()))),
             (&["--setup", "many"], Err(UsageError::Slots("many".into()))),
-            (&["--setup", "2", "test"], Err(UsageError::NoCommand)),
+            (
+                &["queue", "--status", "test"],
+                Err(UsageError::TrailingArgument {
+                    option: "--status".into(),
+                    argument: "test".into(),
+                }),
+            ),
+            (
+                &["--setup", "2", "test"],
+                Err(UsageError::TrailingArgument {
+                    option: "--setup".into(),
+                    argument: "test".into(),
+                }),
+            ),
             (
                 &["--background", "test"],
                 run(Background, Program::Cargo, &["test"]),
@@ -221,6 +249,14 @@ mod tests {
             (
                 &["test", "--setup"],
                 run(Normal, Program::Cargo, &["test", "--setup"]),
+            ),
+            (
+                &["queue", "test", "--status"],
+                run(Normal, Program::Cargo, &["test", "--status"]),
+            ),
+            (
+                &["--", "cmd", "--status"],
+                run(Normal, named("cmd"), &["--status"]),
             ),
         ];
         for (args, expected) in cases {

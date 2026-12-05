@@ -22,6 +22,7 @@ pub fn trials() -> Vec<Trial> {
         the_command_form_skips_the_subcommand_name,
         help_version_and_usage_errors,
         status_shows_the_queue_and_changes_nothing,
+        status_and_setup_reject_trailing_arguments,
         setup_takes_a_number_of_slots,
         setup_sets_the_slots_and_runs_nothing,
     ]
@@ -247,6 +248,28 @@ fn status_shows_the_queue_and_changes_nothing() {
     );
     assert_eq!(status.stdout[3], "a new run would wait for a free slot");
     assert!(holder.finish().status.success());
+}
+
+fn status_and_setup_reject_trailing_arguments() {
+    let fixture = Fixture::new();
+    for (args, option, argument) in [
+        (&["queue", "--status", "test"][..], "--status", "test"),
+        (&["--setup", "2", "test"][..], "--setup", "test"),
+        (&["--status", "a\nb"][..], "--status", r"a\nb"),
+        (&["--setup", "2", "a\r\nb"][..], "--setup", r"a\r\nb"),
+    ] {
+        let run = fixture.start(args).finish();
+        assert_eq!(run.status.code(), Some(2), "{args:?}");
+        assert!(run.stdout.is_empty(), "{args:?}: {:?}", run.stdout);
+        assert_eq!(
+            run.stderr,
+            [format!(
+                "cargo-queue: {option} takes no further arguments; `{argument}` was not run"
+            )]
+        );
+    }
+    assert!(!fixture.path("queue/gate.lock").exists());
+    assert!(!fixture.lock().exists());
 }
 
 fn setup_takes_a_number_of_slots() {
