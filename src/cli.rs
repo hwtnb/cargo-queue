@@ -1,5 +1,5 @@
 //! The command line: `[queue] [--background] (-- <command...> | <cargo arguments...>)`,
-//! or one of `--setup [slots]`, `--status`, `--help` and `--version`.
+//! or one of `--setup [slots]`, `--status`, `--log`, `--help` and `--version`.
 //!
 //! Only the leading options belong to cargo-queue. Everything from the first
 //! other argument on goes to Cargo unchanged, so `cargo queue test --help`
@@ -18,6 +18,8 @@ pub enum Invocation {
     Setup(NonZeroU32),
     /// Show the queue as a new run would find it.
     Status,
+    /// Start the record of runs without running anything.
+    Log,
     Run(Request),
 }
 
@@ -49,7 +51,8 @@ pub enum UsageError {
     NoCommand,
     /// What follows `--setup` is not a number of slots.
     Slots(OsString),
-    /// An argument after a complete `--status` or `--setup` invocation.
+    /// An argument after a complete `--status`, `--setup` or `--log`
+    /// invocation.
     TrailingArgument {
         option: OsString,
         argument: OsString,
@@ -72,18 +75,20 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             }
             Some("-h" | "--help") => return Ok(Invocation::Help),
             Some("-V" | "--version") => return Ok(Invocation::Version),
-            Some(option @ ("--status" | "--setup")) => {
-                let invocation = if option == "--setup" {
-                    let slots = match args.next() {
-                        None => NonZeroU32::MIN,
-                        Some(slots) => slots
-                            .to_str()
-                            .and_then(|slots| slots.parse().ok())
-                            .ok_or(UsageError::Slots(slots))?,
-                    };
-                    Invocation::Setup(slots)
-                } else {
-                    Invocation::Status
+            Some(option @ ("--status" | "--setup" | "--log")) => {
+                let invocation = match option {
+                    "--setup" => {
+                        let slots = match args.next() {
+                            None => NonZeroU32::MIN,
+                            Some(slots) => slots
+                                .to_str()
+                                .and_then(|slots| slots.parse().ok())
+                                .ok_or(UsageError::Slots(slots))?,
+                        };
+                        Invocation::Setup(slots)
+                    }
+                    "--status" => Invocation::Status,
+                    _ => Invocation::Log,
                 };
                 return match args.next() {
                     None => Ok(invocation),
@@ -170,7 +175,7 @@ mod tests {
 
     #[test]
     fn leading_options_belong_to_cargo_queue() {
-        use Invocation::{Help, Status, Version};
+        use Invocation::{Help, Log, Status, Version};
         let setup = |slots| Ok(Invocation::Setup(NonZeroU32::new(slots).expect("a slot")));
         use Priority::{Background, Normal};
         let cases: &[(&[&str], Result<Invocation, UsageError>)] = &[
@@ -184,6 +189,15 @@ mod tests {
             (&["--background", "--status"], Ok(Status)),
             (&["--help", "test"], Ok(Help)),
             (&["--version", "test"], Ok(Version)),
+            (&["--log"], Ok(Log)),
+            (&["queue", "--log"], Ok(Log)),
+            (
+                &["queue", "--log", "test"],
+                Err(UsageError::TrailingArgument {
+                    option: "--log".into(),
+                    argument: "test".into(),
+                }),
+            ),
             (&["--setup"], setup(1)),
             (&["queue", "--setup", "3"], setup(3)),
             (&["--setup", "0"], Err(UsageError::Slots("0".into()))),
@@ -257,6 +271,10 @@ mod tests {
             (
                 &["--", "cmd", "--status"],
                 run(Normal, named("cmd"), &["--status"]),
+            ),
+            (
+                &["test", "--log"],
+                run(Normal, Program::Cargo, &["test", "--log"]),
             ),
         ];
         for (args, expected) in cases {

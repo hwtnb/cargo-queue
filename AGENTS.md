@@ -14,7 +14,8 @@ examples, and update README with them.
 - Invocation: `cargo queue [--background] <cargo arguments...>` and
   `cargo-queue [--background] -- <command...>`, and
   `cargo-queue --setup [<slots>]` to set how many runs may go at once, one
-  without a number, and `cargo-queue --status` to print the queue's state.
+  without a number, `cargo-queue --status` to print the queue's state, and
+  `cargo-queue --log` to start the record of runs.
   Only leading options belong
   to cargo-queue; everything from the first other argument on reaches Cargo
   unchanged.
@@ -33,7 +34,10 @@ examples, and update README with them.
   has two lines: `<PID> <incarnation> <start in Unix seconds>`, then
   `pid <PID> in <cwd>: <command>`, which waiting runs print. On Linux, macOS
   and Windows it counts only while the process with that pid and incarnation
-  runs. Other Unix systems check only whether the pid exists.
+  runs. Other Unix systems check only whether the pid exists. Where
+  `runs.log` exists, each run that took a slot appends one line when its
+  command has ended, with the tab-separated fields README lists. Only
+  `--log` creates that file, and nothing shortens it.
 - Messages: the "waiting for", "still waiting after" and "started after"
   lines on stderr and the lines of `--status` on stdout, as README shows
   them. `--status` judges a new run with the code a real run uses; keep it
@@ -54,7 +58,8 @@ examples, and update README with them.
   `process::exit` because `ExitCode` cannot carry Windows' 32-bit exit codes,
   so `app::run` must drop every guard before it returns.
 - `src/cli.rs` parses arguments into an `Invocation` without side effects.
-  `src/queue.rs` owns the lock and the holder note. `src/child.rs` builds the
+  `src/queue.rs` owns the lock, the holder note and the record of runs.
+  `src/child.rs` builds the
   command, supervises it and maps how it ended to an exit code. The
   queue's rules are unit-tested in `queue.rs` with injected timing and
   memory, since real memory is not under a test's control.

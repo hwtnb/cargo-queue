@@ -18,6 +18,8 @@ pub fn trials() -> Vec<Trial> {
         a_waiter_runs_with_stderr_closed,
         the_holder_note_is_cleared_afterwards,
         the_holder_name_stays_on_one_line,
+        runs_are_recorded_in_a_log_that_exists,
+        log_starts_the_record_and_runs_nothing,
         a_nested_run_does_not_wait,
         the_command_sees_the_lock_as_held,
         exit_codes_follow_the_command_and_shell_conventions,
@@ -30,7 +32,7 @@ pub fn trials() -> Vec<Trial> {
         admin_commands_with_stdout_closed,
         errors_keep_their_exit_code_with_stderr_closed,
         status_shows_the_queue_and_changes_nothing,
-        status_and_setup_reject_trailing_arguments,
+        status_setup_and_log_reject_trailing_arguments,
         setup_takes_a_number_of_slots,
         setup_sets_the_slots_and_runs_nothing,
     ]
@@ -161,6 +163,88 @@ fn the_holder_name_stays_on_one_line() {
     assert!(holder.finish().status.success());
     assert!(waiter.finish().status.success());
     assert_eq!(fixture.read("log"), format!("{argument}\n"));
+}
+
+fn runs_are_recorded_in_a_log_that_exists() {
+    let fixture = Fixture::new();
+    let log = fixture.path("queue/runs.log");
+    assert!(
+        fixture
+            .start_child("exit", &["0"])
+            .finish()
+            .status
+            .success()
+    );
+    assert!(!log.exists(), "no run creates the log");
+
+    fs::write(&log, "").expect("start the log");
+    let (holder, held) = fixture.hold(&[]);
+    let pid = holder.pid().to_string();
+    assert!(holder.finish().status.success());
+    let failed = fixture.start_child("exit", &["7"]).finish();
+    assert_eq!(failed.status.code(), Some(7), "{:?}", failed.stderr);
+    let missing = fixture
+        .start(&["--", "cargo-queue-test-no-such-command"])
+        .finish();
+    assert_eq!(missing.status.code(), Some(127), "{:?}", missing.stderr);
+    // A nested run takes no slot of its own, so it adds no line.
+    let mut nested = fixture.child("exit", &["0"]);
+    nested.env("CARGO_QUEUE_HELD", "1");
+    assert!(Run::start(nested).finish().status.success());
+
+    let contents = fixture.read("queue/runs.log");
+    let runs: Vec<Vec<_>> = contents
+        .lines()
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert_eq!(runs.len(), 3, "{contents}");
+    for run in &runs {
+        assert_eq!(run.len(), 7, "{contents}");
+        run[0]
+            .parse::<u64>()
+            .expect("when the run joined the queue");
+        run[1].parse::<f64>().expect("the seconds it waited");
+        run[2].parse::<f64>().expect("the seconds it ran");
+    }
+    let exe = child_exe();
+    assert_eq!(
+        runs[0][3..],
+        ["0", pid.as_str(), held.cwd.as_str(), exe.as_str()],
+        "{contents}"
+    );
+    assert_eq!(runs[1][3], "7", "{contents}");
+    assert_eq!(runs[1][6], format!("{exe} 7"), "{contents}");
+    assert_eq!(runs[2][3], "127", "{contents}");
+    assert_eq!(runs[2][6], "cargo-queue-test-no-such-command", "{contents}");
+}
+
+fn log_starts_the_record_and_runs_nothing() {
+    let fixture = Fixture::new();
+    let log = fixture.queue().join("runs.log");
+    let message = format!(
+        "cargo-queue: runs are recorded in {}; delete it to stop",
+        log.display()
+    );
+    let started = fixture.start(&["queue", "--log"]).finish();
+    assert!(started.status.success(), "{:?}", started.stderr);
+    assert_eq!(started.stdout, [message.as_str()]);
+    assert_eq!(fs::read_to_string(&log).expect("read the log"), "");
+    assert!(!fixture.lock().exists(), "starting the log takes no slot");
+
+    assert!(
+        fixture
+            .start_child("exit", &["0"])
+            .finish()
+            .status
+            .success()
+    );
+    let recorded = fs::read_to_string(&log).expect("read the log");
+    assert_eq!(recorded.lines().count(), 1, "{recorded}");
+    // Asking again keeps what is recorded.
+    let again = fixture.start(&["--log"]).finish();
+    assert!(again.status.success(), "{:?}", again.stderr);
+    assert_eq!(again.stdout, [message.as_str()]);
+    assert_eq!(fs::read_to_string(&log).expect("read the log"), recorded);
 }
 
 fn a_nested_run_does_not_wait() {
@@ -349,6 +433,16 @@ fn admin_commands_with_stdout_closed() {
     assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
     assert!(fixture.lock().exists());
     assert!(fixture.path("queue/2.lock").exists());
+
+    let (reader, writer) = io::pipe().expect("create a stdout pipe");
+    drop(reader);
+    let output = fixture
+        .cargo_queue(&["--log"])
+        .stdout(writer)
+        .output()
+        .expect("start the log with stdout closed");
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+    assert!(fixture.path("queue/runs.log").exists());
 }
 
 fn errors_keep_their_exit_code_with_stderr_closed() {
@@ -415,11 +509,12 @@ fn status_shows_the_queue_and_changes_nothing() {
     assert!(holder.finish().status.success());
 }
 
-fn status_and_setup_reject_trailing_arguments() {
+fn status_setup_and_log_reject_trailing_arguments() {
     let fixture = Fixture::new();
     for (args, option, argument) in [
         (&["queue", "--status", "test"][..], "--status", "test"),
         (&["--setup", "2", "test"][..], "--setup", "test"),
+        (&["queue", "--log", "test"][..], "--log", "test"),
         (&["--status", "a\nb"][..], "--status", r"a\nb"),
         (&["--setup", "2", "a\r\nb"][..], "--setup", r"a\r\nb"),
     ] {
@@ -435,6 +530,7 @@ fn status_and_setup_reject_trailing_arguments() {
     }
     assert!(!fixture.path("queue/gate.lock").exists());
     assert!(!fixture.lock().exists());
+    assert!(!fixture.path("queue/runs.log").exists());
 }
 
 fn setup_takes_a_number_of_slots() {

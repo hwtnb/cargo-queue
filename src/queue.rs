@@ -16,7 +16,10 @@
 //! - `gate.lock`, held while one run decides whether it may start or
 //!   `--setup` changes the slots, so no two of them act at once. A run lists
 //!   and opens the slots anew each time it holds the gate, so it never acts
-//!   on slots that `--setup` has removed.
+//!   on slots that `--setup` has removed;
+//! - `runs.log`, only where the user created it, as `--log` does. Each run
+//!   adds a line to it when its command has ended; no run creates or
+//!   shortens it.
 //!
 //! A run starts at once when no other run is running. Beside other runs, it
 //! needs a free slot, every running run to have recorded a start `ramp_up`
@@ -148,6 +151,33 @@ impl Queue {
         (1..=slots).try_for_each(|number| self.create_slot(number).map(drop))
     }
 
+    /// Creates `runs.log` unless it exists, so that runs record themselves
+    /// from now on, and returns where it is. A record already there stays
+    /// as it is.
+    pub fn start_log(&self) -> io::Result<PathBuf> {
+        let path = self.log_path();
+        let existed = path.exists();
+        fs::create_dir_all(&self.dir)?;
+        match OpenOptions::new().append(true).create(true).open(&path) {
+            Ok(_) => Ok(path),
+            Err(error) => {
+                let message = if existed {
+                    format!("cannot write to {} ({error})", path.display())
+                } else {
+                    format!(
+                        "cannot create {} ({error}); run `cargo-queue --log` outside the sandbox",
+                        path.display()
+                    )
+                };
+                Err(io::Error::new(error.kind(), message))
+            }
+        }
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.dir.join("runs.log")
+    }
+
     /// Waits until this run may start, telling the user whom it waits for,
     /// then notes `name` for the runs that queue behind this one.
     pub fn wait_for_turn(&self, name: &str) -> io::Result<Turn> {
@@ -170,9 +200,18 @@ impl Queue {
         // The latest reason to wait; none yet while the gate stays busy.
         let mut blocked = None;
         let mut next_report = None;
+        let queued = SystemTime::now();
         let turn = loop {
             match self.try_start(name, timing.ramp_up, &mut memory)? {
-                Attempt::Started(turn) => break turn,
+                Attempt::Started(slot) => {
+                    break Turn {
+                        _slot: slot,
+                        log: self.log_path(),
+                        queued,
+                        waited: waiting.elapsed(),
+                        started: Instant::now(),
+                    };
+                }
                 Attempt::Blocked(reason) => blocked = Some(reason),
                 Attempt::Busy => {}
             }
@@ -220,7 +259,7 @@ impl Queue {
         Ok(match free {
             // Written before the gate opens, so the next run to decide sees
             // when this one started.
-            Ok((number, lock)) => Attempt::Started(Turn {
+            Ok((number, lock)) => Attempt::Started(Slot {
                 holder: write_holder(&self.holder_path(number), name),
                 _lock: lock,
             }),
@@ -432,12 +471,71 @@ impl Queue {
 
 /// Holds a slot; another run may take it once this is dropped.
 pub struct Turn {
+    _slot: Slot,
+    /// `runs.log` in the queue directory, whether or not it exists.
+    log: PathBuf,
+    /// When this run joined the queue.
+    queued: SystemTime,
+    /// How long it was in the queue before it took the slot.
+    waited: Duration,
+    /// When it took the slot.
+    started: Instant,
+}
+
+impl Turn {
+    /// Adds this run to `runs.log` if the user keeps one: how its command,
+    /// started in `directory`, ended. Recording is best effort, like the
+    /// holder note; a run that cannot write the line goes unrecorded.
+    pub fn record(&self, code: i32, directory: &str, command: &str) {
+        let line = record_line(
+            self.queued,
+            self.waited,
+            self.started.elapsed(),
+            code,
+            directory,
+            command,
+        );
+        // Appending without creating: the file's presence is the switch.
+        if let Ok(mut log) = OpenOptions::new().append(true).open(&self.log) {
+            // One write, so lines of runs that end together stay whole.
+            let _ = log.write_all(line.as_bytes());
+        }
+    }
+}
+
+/// A line of `runs.log`: the tab-separated time the run joined the queue in
+/// seconds since the Unix epoch, seconds waited, seconds from taking the
+/// slot until the command ended, exit code, pid, directory and command.
+fn record_line(
+    queued: SystemTime,
+    waited: Duration,
+    ran: Duration,
+    code: i32,
+    directory: &str,
+    command: &str,
+) -> String {
+    format!(
+        "{}\t{:.1}\t{:.1}\t{code}\t{}\t{}\t{}\n",
+        queued
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        waited.as_secs_f64(),
+        ran.as_secs_f64(),
+        process::id(),
+        Note::one_line(directory),
+        Note::one_line(command),
+    )
+}
+
+/// A slot's lock and the note beside it.
+struct Slot {
     /// The note this run wrote, or `None` when it could not write one.
     holder: Option<File>,
     _lock: File,
 }
 
-impl Drop for Turn {
+impl Drop for Slot {
     fn drop(&mut self) {
         // Runs before the fields drop and release the lock, so a later holder
         // that cannot write a note is never shown as this command.
@@ -507,7 +605,7 @@ enum Inspection {
 }
 
 enum Attempt {
-    Started(Turn),
+    Started(Slot),
     Blocked(Blocked),
     /// Another run has kept `gate.lock` for too long, so nothing was checked.
     Busy,
@@ -1142,6 +1240,80 @@ mod tests {
                  a new run would wait (another run did not record when it started)"
         ));
         drop(second);
+    }
+
+    #[test]
+    fn a_record_line_lists_the_run_in_tab_separated_fields() {
+        let line = record_line(
+            UNIX_EPOCH + Duration::from_secs(1_796_968_840),
+            Duration::from_millis(187_260),
+            Duration::from_millis(5_540),
+            0,
+            "/home/me/b",
+            "cargo build --release -j 1",
+        );
+        assert_eq!(
+            line,
+            format!(
+                "1796968840\t187.3\t5.5\t0\t{}\t/home/me/b\tcargo build --release -j 1\n",
+                process::id()
+            )
+        );
+    }
+
+    #[test]
+    fn runs_are_recorded_only_in_a_log_the_user_keeps() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 1);
+        let unrecorded = start(&queue, "first");
+        unrecorded.record(0, "/work", "first");
+        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock"]);
+        drop(unrecorded);
+
+        let log = queue.dir.join("runs.log");
+        fs::write(&log, "kept\n").expect("start the log");
+        let recorded = start(&queue, "second");
+        // Control characters would break the line and its fields.
+        recorded.record(101, "/a\tb", "cargo test\nx");
+        drop(recorded);
+        let contents = fs::read_to_string(&log).expect("read the log");
+        let lines: Vec<_> = contents.lines().collect();
+        assert_eq!(lines.len(), 2, "{contents}");
+        assert_eq!(lines[0], "kept");
+        let fields: Vec<_> = lines[1].split('\t').collect();
+        assert_eq!(fields.len(), 7, "{contents}");
+        let queued: u64 = fields[0].parse().expect("when the run joined the queue");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("a time after the epoch")
+            .as_secs();
+        assert!(
+            queued <= now && now - queued < TIMEOUT.as_secs(),
+            "{queued}"
+        );
+        for seconds in &fields[1..3] {
+            let seconds: f64 = seconds.parse().expect("a number of seconds");
+            assert!((0.0..TIMEOUT.as_secs_f64()).contains(&seconds), "{seconds}");
+        }
+        let pid = process::id().to_string();
+        assert_eq!(fields[3..], ["101", pid.as_str(), "/a b", "cargo test x"]);
+    }
+
+    #[test]
+    fn starting_the_log_keeps_a_record_already_there() {
+        let dir = queue_dir();
+        let queue = bare_queue(&dir);
+        let log = queue.start_log().expect("start the log");
+        assert_eq!(log, queue.dir.join("runs.log"));
+        assert_eq!(files(&queue), ["runs.log"]);
+
+        let run = start(&queue, "first");
+        run.record(0, "/work", "first");
+        drop(run);
+        let recorded = fs::read_to_string(&log).expect("read the log");
+        assert_eq!(recorded.lines().count(), 1, "{recorded}");
+        assert_eq!(queue.start_log().expect("start it again"), log);
+        assert_eq!(fs::read_to_string(&log).expect("read the log"), recorded);
     }
 
     #[test]

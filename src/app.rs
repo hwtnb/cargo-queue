@@ -19,7 +19,7 @@ By default, each user has one slot.
 Usage:
   cargo queue [--background] <cargo arguments...>
   cargo-queue [--background] -- <command...>
-  cargo-queue --setup [<slots>] | --status | --help | --version
+  cargo-queue --setup [<slots>] | --status | --log | --help | --version
 
 Waits for a lock in ~/.cache/cargo-queue, then runs the command and releases
 the lock when it exits. To share a custom queue across projects, set
@@ -54,6 +54,12 @@ not write its note.
 memory check says, and whether a run started now would start or wait. It
 changes nothing and reserves nothing.
 
+`cargo-queue --log` creates runs.log in the queue directory, unless it is
+there already, and runs nothing. While that file exists, each run adds a line
+to it when its command has ended: when it joined the queue, the seconds it
+waited and ran, its exit status, pid, directory and command. Delete the file
+to stop.
+
 The lock files are only read, so a sandbox that denies writes to them (such as
 Codex's workspace-write mode) still queues, but the files must exist already:
 run `cargo-queue --setup` outside the sandbox after installing.
@@ -76,6 +82,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
         }
         Ok(Invocation::Setup(slots)) => set_up(slots),
         Ok(Invocation::Status) => status(),
+        Ok(Invocation::Log) => start_log(),
         Ok(Invocation::Run(request)) => queue_and_run(request),
         Err(UsageError::NoCommand) => {
             let _ = write!(io::stderr().lock(), "{HELP}");
@@ -130,6 +137,15 @@ fn set_up(slots: NonZeroU32) -> Result<i32, Failure> {
     Ok(0)
 }
 
+fn start_log() -> Result<i32, Failure> {
+    let log = Queue::from_env()?.start_log()?;
+    let _ = print_stdout(format_args!(
+        "cargo-queue: runs are recorded in {}; delete it to stop\n",
+        log.display()
+    ));
+    Ok(0)
+}
+
 fn status() -> Result<i32, Failure> {
     let status = Queue::from_env()?.status(inside_a_queued_command())?;
     print_stdout(format_args!("{status}\n"))
@@ -148,26 +164,27 @@ fn print_stdout(message: fmt::Arguments<'_>) -> Result<i32, Failure> {
 }
 
 fn queue_and_run(request: Request) -> Result<i32, Failure> {
-    let note = holder_note(&request);
-    let command = child::command(request)?;
-    // A nested call already holds the lock through its ancestor; waiting for
-    // it would wait forever.
-    let _turn = if inside_a_queued_command() {
-        None
-    } else {
-        Some(Queue::from_env()?.wait_for_turn(&note)?)
-    };
-    child::run(command)
-}
-
-fn holder_note(request: &Request) -> String {
     let directory = env::current_dir().map_or_else(
         |_| "an unknown directory".to_owned(),
         |directory| directory.display().to_string(),
     );
-    format!(
-        "pid {} in {directory}: {}",
-        process::id(),
-        child::describe(request)
-    )
+    let described = child::describe(&request);
+    let note = format!("pid {} in {directory}: {described}", process::id());
+    let command = child::command(request)?;
+    // A nested call already holds the lock through its ancestor; waiting for
+    // it would wait forever.
+    let turn = if inside_a_queued_command() {
+        None
+    } else {
+        Some(Queue::from_env()?.wait_for_turn(&note)?)
+    };
+    let outcome = child::run(command);
+    if let Some(turn) = &turn {
+        let code = match &outcome {
+            Ok(code) => *code,
+            Err(failure) => failure.code,
+        };
+        turn.record(code, &directory, &described);
+    }
+    outcome
 }

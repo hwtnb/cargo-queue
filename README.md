@@ -62,7 +62,7 @@ has ended.
 ```text
 cargo queue [--background] <cargo arguments...>
 cargo-queue [--background] -- <command...>
-cargo-queue --setup [<slots>] | --status | --help | --version
+cargo-queue --setup [<slots>] | --status | --log | --help | --version
 ```
 
 The first form runs Cargo: `$CARGO`, which Cargo sets for its subcommands, or
@@ -71,8 +71,8 @@ that calls Cargo itself. cargo-queue reads its own options only before the
 command; everything from the first other argument on is passed through
 unchanged, so `cargo queue test --help` shows Cargo's help.
 
-`--status` takes no arguments, and `--setup` takes only an optional slot
-count. For example, `cargo queue --status test` exits with status 2 and reports
+`--status` and `--log` take no arguments, and `--setup` takes only an
+optional slot count. For example, `cargo queue --status test` exits with status 2 and reports
 that `test` was not run.
 
 To use another toolchain, name it before `queue`, as in
@@ -148,6 +148,7 @@ when it is short and does little besides run Cargo."
 | `CARGO_QUEUE_DIR` | The directory that holds the queue's files. Defaults to `~/.cache/cargo-queue`. To share a custom queue across projects, use the same absolute path, for example `CARGO_QUEUE_DIR=/path/to/shared-queue`. |
 | `--setup [<slots>]` | Gives the queue that many slots, one without a number, and runs nothing. |
 | `--status` | Prints the slots, the memory check and what a new run would do. Creates and changes nothing. |
+| `--log` | Creates `runs.log` in the queue directory, where each later run adds a line, and runs nothing. Leaves a record already there as it is. |
 | `CARGO_QUEUE_HELD` | Set to `1` for the command. A cargo-queue started inside it runs at once instead of waiting for its own ancestor. Remove it when spawning a detached process that needs to queue after the command exits (see Limitations). |
 
 ### Exit status
@@ -158,12 +159,40 @@ when it is short and does little besides run Cargo."
 | 128 + N | Signal N ended the command (Unix). |
 | 127 | The command was not found. |
 | 126 | The command could not be started. |
-| 2 | The arguments name no command, put a `+toolchain` after `queue`, give `--setup` something other than a number from 1 up, add arguments after `--status` or the slot count, or ask for something this system does not support. |
-| 1 | Another error, such as a lock file that cannot be created, a `--setup` that would remove a slot in use, or `--status`, `--help` or `--version` whose output could not be written. |
+| 2 | The arguments name no command, put a `+toolchain` after `queue`, give `--setup` something other than a number from 1 up, add arguments after `--status`, `--log` or the slot count, or ask for something this system does not support. |
+| 1 | Another error, such as a lock file or a record that cannot be created, a `--setup` that would remove a slot in use, or `--status`, `--help` or `--version` whose output could not be written. |
 
 cargo-queue keeps going when it cannot write a notice or diagnostic to
-stderr. A completed `--setup` returns 0 even if it cannot write the
-confirmation to stdout. Queued commands handle their own output.
+stderr. A completed `--setup` or `--log` returns 0 even if it cannot write
+the confirmation to stdout. Queued commands handle their own output.
+
+### A record of runs
+
+While the queue directory holds a file named `runs.log`, each run adds a line
+to it when its command has ended. `cargo-queue --log` creates the file and
+runs nothing; delete the file to stop recording.
+
+```text
+$ cargo-queue --log
+cargo-queue: runs are recorded in /home/me/.cache/cargo-queue/runs.log; delete it to stop
+```
+
+A record already there stays as it is, so it is safe to ask again. No run
+creates the file or shortens it. Like `--setup`, `--log` has to run where the
+queue directory can be written, outside a sandbox that denies that.
+
+```text
+1796968833	0.0	12.4	0	56536	/home/me/a	cargo test -j 2
+1796968840	187.3	5.5	0	56811	/home/me/b	cargo build --release -j 1
+```
+
+The fields are separated by tabs: when the run joined the queue, in seconds
+since the Unix epoch; the seconds it waited; the seconds from its start until
+its command ended; the exit status; cargo-queue's pid; and the directory and
+the command as the holder note shows them. A line stands for a run that took
+a slot, so a nested cargo-queue inside a queued command adds none. Neither
+does a run that cannot write to the file, as in a sandbox that denies writes
+to the queue directory, or one whose cargo-queue was killed.
 
 ## How it works
 
