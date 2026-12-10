@@ -284,28 +284,35 @@ impl Queue {
     }
 
     /// The queue as a new run would find it, for `--status`. Creates
-    /// nothing and keeps no lock.
-    pub fn status(&self) -> io::Result<String> {
-        self.report(Timing::REAL.ramp_up, platform::memory())
+    /// nothing and keeps no lock. A run started `inside` a queued command
+    /// does not join the queue, so the last line says that instead.
+    pub fn status(&self, inside: bool) -> io::Result<String> {
+        self.report(Timing::REAL.ramp_up, platform::memory(), inside)
     }
 
-    fn report(&self, ramp_up: Duration, memory: Memory) -> io::Result<String> {
+    fn report(&self, ramp_up: Duration, memory: Memory, inside: bool) -> io::Result<String> {
         let mut lines = vec![format!("queue: {}", self.dir.display())];
         let memory_line = match memory {
             Memory::Spare => "memory: to spare",
             Memory::Tight => "memory: under pressure",
             Memory::Unknown => "memory: unavailable",
         };
-        let verdict = match self.inspect(&mut lines, ramp_up, memory)? {
-            Inspection::NotSetUp => "would start if it can create the queue's files; \
-                where it cannot, run `cargo-queue --setup` outside the sandbox first"
-                .to_owned(),
-            Inspection::Busy => "cannot be judged now: another run holds gate.lock".to_owned(),
-            Inspection::Judged(None) => "would start".to_owned(),
-            Inspection::Judged(Some(Reason::Full)) => "would wait for a free slot".to_owned(),
-            Inspection::Judged(Some(reason)) => format!("would wait{}", reason.suffix()),
+        let inspection = self.inspect(&mut lines, ramp_up, memory)?;
+        let verdict = if inside {
+            "a run started here would start at once (inside a queued command)".to_owned()
+        } else {
+            let verdict = match inspection {
+                Inspection::NotSetUp => "would start if it can create the queue's files; \
+                    where it cannot, run `cargo-queue --setup` outside the sandbox first"
+                    .to_owned(),
+                Inspection::Busy => "cannot be judged now: another run holds gate.lock".to_owned(),
+                Inspection::Judged(None) => "would start".to_owned(),
+                Inspection::Judged(Some(Reason::Full)) => "would wait for a free slot".to_owned(),
+                Inspection::Judged(Some(reason)) => format!("would wait{}", reason.suffix()),
+            };
+            format!("a new run {verdict}")
         };
-        lines.extend([memory_line.to_owned(), format!("a new run {verdict}")]);
+        lines.extend([memory_line.to_owned(), verdict]);
         Ok(lines.join("\n"))
     }
 
@@ -1069,7 +1076,11 @@ mod tests {
         let dir = queue_dir();
         let queue = bare_queue(&dir);
         let at = format!("queue: {}", queue.dir.display());
-        let report = |memory| queue.report(Duration::ZERO, memory).expect("a report");
+        let report = |memory| {
+            queue
+                .report(Duration::ZERO, memory, false)
+                .expect("a report")
+        };
         assert_eq!(
             report(Memory::Unknown),
             format!(
@@ -1110,6 +1121,19 @@ mod tests {
         let second = wait(&queue, "second", Duration::ZERO, Memory::Spare).turn();
         assert_eq!(before, ["1.holder", "1.lock", "2.lock", "gate.lock"]);
         assert!(report(Memory::Spare).ends_with("a new run would wait for a free slot"));
+        // Inside a queued command the same queue is shown, but a run
+        // started there does not wait for it.
+        let inside = queue
+            .report(Duration::ZERO, Memory::Spare, true)
+            .expect("a report");
+        assert_eq!(inside.lines().count(), 5, "{inside}");
+        assert!(
+            inside.ends_with(
+                "memory: to spare\n\
+                 a run started here would start at once (inside a queued command)"
+            ),
+            "{inside}"
+        );
 
         fs::write(queue.holder_path(2), "").expect("clear the note");
         drop(first);
@@ -1128,7 +1152,7 @@ mod tests {
         gate.lock().expect("hold the gate");
         assert_eq!(
             queue
-                .report(Duration::ZERO, Memory::Spare)
+                .report(Duration::ZERO, Memory::Spare, false)
                 .expect("a report"),
             format!(
                 "queue: {}\nmemory: to spare\n\

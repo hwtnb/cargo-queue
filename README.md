@@ -122,6 +122,13 @@ Before the queue is set up, `--status` ends with this message.
 a new run would start if it can create the queue's files; where it cannot, run `cargo-queue --setup` outside the sandbox first
 ```
 
+Inside a queued command, where a nested cargo-queue runs at once, the last
+line says that instead.
+
+```text
+a run started here would start at once (inside a queued command)
+```
+
 A command holds its slot until it exits, whether or not it is building at the
 time. Give the second form only commands that do little besides run Cargo. In
 a long script that also does other work, queue each Cargo command inside it

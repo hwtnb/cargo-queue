@@ -401,6 +401,17 @@ fn status_shows_the_queue_and_changes_nothing() {
         status.stdout
     );
     assert_eq!(status.stdout[3], "a new run would wait for a free slot");
+
+    // Asked from inside a queued command, where a nested run does not wait.
+    let mut inside = fixture.cargo_queue(&["--status"]);
+    inside.env("CARGO_QUEUE_HELD", "1");
+    let inside = Run::start(inside).finish();
+    assert!(inside.status.success(), "{:?}", inside.stderr);
+    assert!(inside.stdout[1].starts_with(&slot), "{:?}", inside.stdout);
+    assert_eq!(
+        inside.stdout[3],
+        "a run started here would start at once (inside a queued command)"
+    );
     assert!(holder.finish().status.success());
 }
 

@@ -131,7 +131,13 @@ fn set_up(slots: NonZeroU32) -> Result<i32, Failure> {
 }
 
 fn status() -> Result<i32, Failure> {
-    print_stdout(format_args!("{}\n", Queue::from_env()?.status()?))
+    let status = Queue::from_env()?.status(inside_a_queued_command())?;
+    print_stdout(format_args!("{status}\n"))
+}
+
+/// Whether an ancestor's cargo-queue already holds a slot for this process.
+fn inside_a_queued_command() -> bool {
+    env::var_os(child::HELD).is_some_and(|held| held == "1")
 }
 
 fn print_stdout(message: fmt::Arguments<'_>) -> Result<i32, Failure> {
@@ -146,9 +152,10 @@ fn queue_and_run(request: Request) -> Result<i32, Failure> {
     let command = child::command(request)?;
     // A nested call already holds the lock through its ancestor; waiting for
     // it would wait forever.
-    let _turn = match env::var_os(child::HELD) {
-        Some(held) if held == "1" => None,
-        _ => Some(Queue::from_env()?.wait_for_turn(&note)?),
+    let _turn = if inside_a_queued_command() {
+        None
+    } else {
+        Some(Queue::from_env()?.wait_for_turn(&note)?)
     };
     child::run(command)
 }
