@@ -162,20 +162,27 @@ impl Queue {
             Ok(_) => return Err(not_a_regular_file(&path)),
             Err(_) => false,
         };
-        let mut options = OpenOptions::new();
-        options.append(true).create(true);
+        let mut options = log_options();
+        options.create(true);
         platform::owner_only(&mut options);
         match fs::create_dir_all(&self.dir).and_then(|()| options.open(&path)) {
-            Ok(_) => Ok(path),
+            // The path may name something else by now; the opened file
+            // settles it.
+            Ok(log) if log.metadata()?.is_file() => Ok(path),
+            Ok(_) => Err(not_a_regular_file(&path)),
             Err(error) => {
-                let message = if existed {
-                    format!("cannot write to {} ({error})", path.display())
-                } else {
-                    format!(
-                        "cannot create {} ({error}); run `cargo-queue --log` outside the sandbox",
-                        path.display()
-                    )
+                let action = if existed { "write to" } else { "create" };
+                // Only a refusal goes away outside a sandbox; a mistaken
+                // path does not.
+                let advice = match error.kind() {
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                        if !existed =>
+                    {
+                        "; run `cargo-queue --log` outside the sandbox"
+                    }
+                    _ => "",
                 };
+                let message = format!("cannot {action} {} ({error}){advice}", path.display());
                 Err(io::Error::new(error.kind(), message))
             }
         }
@@ -502,13 +509,12 @@ impl Turn {
             directory,
             command,
         );
-        // Opening anything else may never return: a named pipe waits for
-        // a reader, and this run still holds its slot.
-        if !fs::metadata(&self.log).is_ok_and(|log| log.is_file()) {
-            return;
-        }
         // Appending without creating: the file's presence is the switch.
-        if let Ok(mut log) = OpenOptions::new().append(true).open(&self.log) {
+        // Only a regular file is a record, whatever the path named a moment
+        // ago, so the opened file is what gets checked.
+        if let Ok(mut log) = log_options().open(&self.log)
+            && log.metadata().is_ok_and(|log| log.is_file())
+        {
             // One write, so lines of runs that end together stay whole.
             let _ = log.write_all(line.as_bytes());
         }
@@ -711,6 +717,16 @@ fn create(path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(path)
+}
+
+/// How `runs.log` is opened: for appending, and without waiting, since a
+/// named pipe in its place would wait for a reader while a run holds its
+/// slot.
+fn log_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.append(true);
+    platform::without_waiting(&mut options);
+    options
 }
 
 fn not_a_regular_file(path: &Path) -> io::Error {
@@ -1353,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn a_log_that_cannot_be_created_says_where_to_create_it() {
+    fn a_mistaken_path_is_not_blamed_on_a_sandbox() {
         let dir = queue_dir();
         // A file where the queue directory would go, so nothing can be
         // created below it on any system.
@@ -1366,10 +1382,7 @@ mod tests {
             message.starts_with(&format!("cannot create {} (", log.display())),
             "{message}"
         );
-        assert!(
-            message.ends_with("); run `cargo-queue --log` outside the sandbox"),
-            "{message}"
-        );
+        assert!(message.ends_with(')'), "{message}");
     }
 
     #[test]

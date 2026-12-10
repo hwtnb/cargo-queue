@@ -6,7 +6,7 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
@@ -35,6 +35,7 @@ pub fn trials() -> Vec<Trial> {
         a_missing_lock_file_in_a_read_only_directory_is_explained,
         a_new_log_is_for_its_owner_alone,
         a_named_pipe_in_place_of_the_log_holds_no_run_up,
+        a_log_refused_by_a_read_only_directory_says_where_to_create_it,
         background,
     ];
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -101,6 +102,41 @@ fn a_named_pipe_in_place_of_the_log_holds_no_run_up() {
             "cargo-queue: {} is not a regular file",
             log.display()
         )]
+    );
+
+    // With a reader the pipe opens, and is still no record to write to.
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&log)
+        .expect("open the pipe for reading");
+    let run = fixture
+        .start_child("exit", &["0"])
+        .finish_with_timeout(TIMEOUT)
+        .expect("the run ends with a reader");
+    assert!(run.status.success(), "{:?}", run.stderr);
+    let mut written = Vec::new();
+    match reader.read_to_end(&mut written) {
+        Ok(_) => {}
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}"),
+    }
+    assert!(written.is_empty(), "{written:?}");
+}
+
+fn a_log_refused_by_a_read_only_directory_says_where_to_create_it() {
+    let fixture = Fixture::new();
+    let _sealed = Sealed::new(fixture.path("queue"));
+    let run = fixture.start(&["--log"]).finish();
+    assert_eq!(run.status.code(), Some(1));
+    let message = &run.stderr[0];
+    let expected = format!(
+        "cargo-queue: cannot create {} (",
+        fixture.path("queue/runs.log").display()
+    );
+    assert!(message.starts_with(&expected), "{message}");
+    assert!(
+        message.ends_with("); run `cargo-queue --log` outside the sandbox"),
+        "{message}"
     );
 }
 

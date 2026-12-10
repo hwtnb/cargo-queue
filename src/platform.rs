@@ -10,6 +10,10 @@
 //! `owner_only(options)` makes a file these options create readable and
 //! writable by its owner alone, where the system sets that when it creates a
 //! file. On Windows a new file takes the access rules of its directory.
+//!
+//! `without_waiting(options)` makes opening with these options return at
+//! once where it could wait for another process, as opening a named pipe for
+//! writing waits for a reader on Unix.
 
 #[cfg(unix)]
 mod unix;
@@ -17,9 +21,13 @@ mod unix;
 mod windows;
 
 #[cfg(unix)]
-pub use unix::{Supervision, background, exit_code, incarnation, memory, owner_only};
+pub use unix::{
+    Supervision, background, exit_code, incarnation, memory, owner_only, without_waiting,
+};
 #[cfg(windows)]
-pub use windows::{Supervision, background, exit_code, incarnation, memory, owner_only};
+pub use windows::{
+    Supervision, background, exit_code, incarnation, memory, owner_only, without_waiting,
+};
 
 /// Whether the system has memory for another build beside running ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

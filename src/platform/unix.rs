@@ -139,6 +139,10 @@ pub fn owner_only(options: &mut OpenOptions) {
     options.mode(0o600);
 }
 
+pub fn without_waiting(options: &mut OpenOptions) {
+    options.custom_flags(libc::O_NONBLOCK);
+}
+
 /// The command's exit code, or 128 + N when signal N ended it, as shells
 /// report it.
 pub fn exit_code(status: ExitStatus) -> i32 {

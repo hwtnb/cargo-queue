@@ -98,6 +98,8 @@ fn end_children_with_this_process() -> io::Result<()> {
 
 pub fn owner_only(_options: &mut OpenOptions) {}
 
+pub fn without_waiting(_options: &mut OpenOptions) {}
+
 pub fn exit_code(status: ExitStatus) -> i32 {
     status
         .code()

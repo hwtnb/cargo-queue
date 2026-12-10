@@ -180,8 +180,9 @@ cargo-queue: runs are recorded in /home/me/.cache/cargo-queue/runs.log; delete i
 A record already there stays as it is, so it is safe to ask again. On Unix a
 new record can be read and written by its owner alone, since it keeps the
 directories and commands of past runs. No run creates the file or shortens
-it, and a run adds nothing where `runs.log` is not a regular file. Like `--setup`, `--log` has to run where the
-queue directory can be written, outside a sandbox that denies that.
+it, and a run adds nothing where `runs.log` is not a regular file. Like
+`--setup`, `--log` has to run where the queue directory can be written,
+outside a sandbox that denies that.
 
 ```text
 1796968833.482	0.000	12.417	0	56536	/home/me/a	cargo test -j 2
