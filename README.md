@@ -177,18 +177,20 @@ $ cargo-queue --log
 cargo-queue: runs are recorded in /home/me/.cache/cargo-queue/runs.log; delete it to stop
 ```
 
-A record already there stays as it is, so it is safe to ask again. No run
-creates the file or shortens it. Like `--setup`, `--log` has to run where the
+A record already there stays as it is, so it is safe to ask again. On Unix a
+new record can be read and written by its owner alone, since it keeps the
+directories and commands of past runs. No run creates the file or shortens
+it, and a run adds nothing where `runs.log` is not a regular file. Like `--setup`, `--log` has to run where the
 queue directory can be written, outside a sandbox that denies that.
 
 ```text
-1796968833	0.0	12.4	0	56536	/home/me/a	cargo test -j 2
-1796968840	187.3	5.5	0	56811	/home/me/b	cargo build --release -j 1
+1796968833.482	0.000	12.417	0	56536	/home/me/a	cargo test -j 2
+1796968840.123	187.260	5.540	0	56811	/home/me/b	cargo build --release -j 1
 ```
 
 The fields are separated by tabs: when the run joined the queue, in seconds
 since the Unix epoch; the seconds it waited; the seconds from its start until
-its command ended; the exit status; cargo-queue's pid; and the directory and
+its command ended, all three to the millisecond; the exit status; cargo-queue's pid; and the directory and
 the command as the holder note shows them. A line stands for a run that took
 a slot, so a nested cargo-queue inside a queued command adds none. Neither
 does a run that cannot write to the file, as in a sandbox that denies writes

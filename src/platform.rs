@@ -6,6 +6,10 @@
 //! system will not say. Linux, macOS and Windows keep that promise; on
 //! other Unix systems every process with the pid looks the same, exited or
 //! not.
+//!
+//! `owner_only(options)` makes a file these options create readable and
+//! writable by its owner alone, where the system sets that when it creates a
+//! file. On Windows a new file takes the access rules of its directory.
 
 #[cfg(unix)]
 mod unix;
@@ -13,9 +17,9 @@ mod unix;
 mod windows;
 
 #[cfg(unix)]
-pub use unix::{Supervision, background, exit_code, incarnation, memory};
+pub use unix::{Supervision, background, exit_code, incarnation, memory, owner_only};
 #[cfg(windows)]
-pub use windows::{Supervision, background, exit_code, incarnation, memory};
+pub use windows::{Supervision, background, exit_code, incarnation, memory, owner_only};
 
 /// Whether the system has memory for another build beside running ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -33,6 +33,8 @@ pub fn trials() -> Vec<Trial> {
         a_signal_during_startup_never_leaves_the_command_running,
         a_stopped_command_keeps_the_lock,
         a_missing_lock_file_in_a_read_only_directory_is_explained,
+        a_new_log_is_for_its_owner_alone,
+        a_named_pipe_in_place_of_the_log_holds_no_run_up,
         background,
     ];
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -49,6 +51,57 @@ pub fn trials() -> Vec<Trial> {
         ])
         .collect();
     trials
+}
+
+fn a_new_log_is_for_its_owner_alone() {
+    let fixture = Fixture::new();
+    let log = fixture.path("queue/runs.log");
+    assert!(fixture.start(&["--log"]).finish().status.success());
+    let mode = || {
+        let permissions = fs::metadata(&log).expect("read the mode").permissions();
+        permissions.mode() & 0o777
+    };
+    assert_eq!(mode(), 0o600);
+
+    // A record the user opened to others stays as they left it.
+    fs::set_permissions(&log, Permissions::from_mode(0o644)).expect("open the log to others");
+    assert!(fixture.start(&["--log"]).finish().status.success());
+    assert!(
+        fixture
+            .start_child("exit", &["0"])
+            .finish()
+            .status
+            .success()
+    );
+    assert_eq!(mode(), 0o644);
+    assert_eq!(fixture.read("queue/runs.log").lines().count(), 1);
+}
+
+fn a_named_pipe_in_place_of_the_log_holds_no_run_up() {
+    let fixture = Fixture::new();
+    let log = fixture.path("queue/runs.log");
+    let path = std::ffi::CString::new(log.as_os_str().as_bytes()).expect("a path without NUL");
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+    // Opening the pipe for writing would wait for a reader that never comes.
+    let run = fixture
+        .start_child("exit", &["3"])
+        .finish_with_timeout(TIMEOUT)
+        .expect("the run ends without a reader");
+    assert_eq!(run.status.code(), Some(3), "{:?}", run.stderr);
+    let refused = fixture
+        .start(&["--log"])
+        .finish_with_timeout(TIMEOUT)
+        .expect("--log ends without a reader");
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(
+        refused.stderr,
+        [format!(
+            "cargo-queue: {} is not a regular file",
+            log.display()
+        )]
+    );
 }
 
 /// Observes exit without reaping the group leader. Its PID cannot be reused

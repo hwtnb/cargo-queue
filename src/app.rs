@@ -55,10 +55,10 @@ memory check says, and whether a run started now would start or wait. It
 changes nothing and reserves nothing.
 
 `cargo-queue --log` creates runs.log in the queue directory, unless it is
-there already, and runs nothing. While that file exists, each run adds a line
-to it when its command has ended: when it joined the queue, the seconds it
-waited and ran, its exit status, pid, directory and command. Delete the file
-to stop.
+there already, and runs nothing. While that file exists, each run that takes
+a slot adds a line to it when its command has ended: when it joined the queue,
+the seconds it waited and ran, its exit status, pid, directory and command.
+A nested call adds none. Delete the file to stop.
 
 The lock files are only read, so a sandbox that denies writes to them (such as
 Codex's workspace-write mode) still queues, but the files must exist already:

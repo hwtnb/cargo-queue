@@ -153,12 +153,19 @@ impl Queue {
 
     /// Creates `runs.log` unless it exists, so that runs record themselves
     /// from now on, and returns where it is. A record already there stays
-    /// as it is.
+    /// as it is. A new one is for its owner alone, since it keeps the
+    /// directories and commands of past runs.
     pub fn start_log(&self) -> io::Result<PathBuf> {
         let path = self.log_path();
-        let existed = path.exists();
-        fs::create_dir_all(&self.dir)?;
-        match OpenOptions::new().append(true).create(true).open(&path) {
+        let existed = match fs::metadata(&path) {
+            Ok(found) if found.is_file() => true,
+            Ok(_) => return Err(not_a_regular_file(&path)),
+            Err(_) => false,
+        };
+        let mut options = OpenOptions::new();
+        options.append(true).create(true);
+        platform::owner_only(&mut options);
+        match fs::create_dir_all(&self.dir).and_then(|()| options.open(&path)) {
             Ok(_) => Ok(path),
             Err(error) => {
                 let message = if existed {
@@ -495,6 +502,11 @@ impl Turn {
             directory,
             command,
         );
+        // Opening anything else may never return: a named pipe waits for
+        // a reader, and this run still holds its slot.
+        if !fs::metadata(&self.log).is_ok_and(|log| log.is_file()) {
+            return;
+        }
         // Appending without creating: the file's presence is the switch.
         if let Ok(mut log) = OpenOptions::new().append(true).open(&self.log) {
             // One write, so lines of runs that end together stay whole.
@@ -506,6 +518,8 @@ impl Turn {
 /// A line of `runs.log`: the tab-separated time the run joined the queue in
 /// seconds since the Unix epoch, seconds waited, seconds from taking the
 /// slot until the command ended, exit code, pid, directory and command.
+/// The times are to the millisecond, finer than the pause between a waiting
+/// run's checks, so the order in which runs joined and started can be told.
 fn record_line(
     queued: SystemTime,
     waited: Duration,
@@ -514,12 +528,11 @@ fn record_line(
     directory: &str,
     command: &str,
 ) -> String {
+    let queued = queued.duration_since(UNIX_EPOCH).unwrap_or_default();
     format!(
-        "{}\t{:.1}\t{:.1}\t{code}\t{}\t{}\t{}\n",
-        queued
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
+        "{}.{:03}\t{:.3}\t{:.3}\t{code}\t{}\t{}\t{}\n",
+        queued.as_secs(),
+        queued.subsec_millis(),
         waited.as_secs_f64(),
         ran.as_secs_f64(),
         process::id(),
@@ -698,6 +711,13 @@ fn create(path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(path)
+}
+
+fn not_a_regular_file(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} is not a regular file", path.display()),
+    )
 }
 
 fn cannot_open(path: &Path, error: io::Error) -> io::Error {
@@ -1245,7 +1265,7 @@ mod tests {
     #[test]
     fn a_record_line_lists_the_run_in_tab_separated_fields() {
         let line = record_line(
-            UNIX_EPOCH + Duration::from_secs(1_796_968_840),
+            UNIX_EPOCH + Duration::from_millis(1_796_968_840_123),
             Duration::from_millis(187_260),
             Duration::from_millis(5_540),
             0,
@@ -1255,7 +1275,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "1796968840\t187.3\t5.5\t0\t{}\t/home/me/b\tcargo build --release -j 1\n",
+                "1796968840.123\t187.260\t5.540\t0\t{}\t/home/me/b\tcargo build --release -j 1\n",
                 process::id()
             )
         );
@@ -1282,13 +1302,13 @@ mod tests {
         assert_eq!(lines[0], "kept");
         let fields: Vec<_> = lines[1].split('\t').collect();
         assert_eq!(fields.len(), 7, "{contents}");
-        let queued: u64 = fields[0].parse().expect("when the run joined the queue");
+        let queued: f64 = fields[0].parse().expect("when the run joined the queue");
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("a time after the epoch")
-            .as_secs();
+            .as_secs_f64();
         assert!(
-            queued <= now && now - queued < TIMEOUT.as_secs(),
+            (-1.0..TIMEOUT.as_secs_f64()).contains(&(now - queued)),
             "{queued}"
         );
         for seconds in &fields[1..3] {
@@ -1314,6 +1334,42 @@ mod tests {
         assert_eq!(recorded.lines().count(), 1, "{recorded}");
         assert_eq!(queue.start_log().expect("start it again"), log);
         assert_eq!(fs::read_to_string(&log).expect("read the log"), recorded);
+    }
+
+    #[test]
+    fn only_a_regular_file_is_a_log() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 1);
+        let log = queue.dir.join("runs.log");
+        fs::create_dir(&log).expect("put a directory in the log's place");
+        let run = start(&queue, "first");
+        run.record(0, "/work", "first");
+        drop(run);
+        let error = queue.start_log().expect_err("a directory is no log");
+        assert_eq!(
+            error.to_string(),
+            format!("{} is not a regular file", log.display())
+        );
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_created_says_where_to_create_it() {
+        let dir = queue_dir();
+        // A file where the queue directory would go, so nothing can be
+        // created below it on any system.
+        fs::write(dir.path().join("queue"), "").expect("block the queue directory");
+        let queue = bare_queue(&dir);
+        let error = queue.start_log().expect_err("no directory, no log");
+        let message = error.to_string();
+        let log = queue.dir.join("runs.log");
+        assert!(
+            message.starts_with(&format!("cannot create {} (", log.display())),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("); run `cargo-queue --log` outside the sandbox"),
+            "{message}"
+        );
     }
 
     #[test]

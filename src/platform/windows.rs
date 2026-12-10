@@ -3,6 +3,7 @@
 //! successfully, a job object ends the command if cargo-queue is terminated.
 
 use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::process::ExitStatus;
 use std::ptr;
@@ -94,6 +95,8 @@ fn end_children_with_this_process() -> io::Result<()> {
     }
     Ok(())
 }
+
+pub fn owner_only(_options: &mut OpenOptions) {}
 
 pub fn exit_code(status: ExitStatus) -> i32 {
     status

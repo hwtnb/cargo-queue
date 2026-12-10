@@ -200,11 +200,13 @@ fn runs_are_recorded_in_a_log_that_exists() {
     assert_eq!(runs.len(), 3, "{contents}");
     for run in &runs {
         assert_eq!(run.len(), 7, "{contents}");
-        run[0]
-            .parse::<u64>()
-            .expect("when the run joined the queue");
-        run[1].parse::<f64>().expect("the seconds it waited");
-        run[2].parse::<f64>().expect("the seconds it ran");
+        // Every time is to the millisecond.
+        for time in &run[..3] {
+            let (seconds, milliseconds) = time.split_once('.').expect("a fraction");
+            seconds.parse::<u64>().expect("whole seconds");
+            assert_eq!(milliseconds.len(), 3, "{contents}");
+            milliseconds.parse::<u16>().expect("milliseconds");
+        }
     }
     let exe = child_exe();
     assert_eq!(
