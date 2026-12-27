@@ -2,7 +2,7 @@
 //! behavior of Unix systems.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -22,11 +22,13 @@ use crate::support::{Fixture, Run, TIMEOUT, child_exe, wait_until};
 
 pub fn trials() -> Vec<Trial> {
     let trials = trials![
+        dropping_an_unfinished_run_stops_its_command,
         an_exit_timeout_stops_the_command,
         an_output_timeout_stops_the_pipe_holder,
         the_command_receives_non_utf8_arguments,
         a_command_ended_by_a_signal_exits_with_128_plus_its_number,
         sigterm_reaches_the_command_and_the_lock_outlasts_it,
+        killing_the_wrapper_frees_the_slot_while_its_command_still_runs,
         foreground_ctrl_c_reaches_the_command_once,
         pid_sigint_outside_the_foreground_reaches_the_command_once,
         ctrl_c_during_startup_never_leaves_the_command_running,
@@ -170,18 +172,17 @@ fn run_has_event(pid: u32, event: libc::c_int) -> bool {
     false
 }
 
-pub fn kill_run_group(pid: u32) {
+pub fn kill_run_group(pid: u32) -> io::Result<()> {
     let pgid = libc::pid_t::try_from(pid).expect("a process group ID");
     // SAFETY: Run started a group with this PID; its leader is still unreaped.
     let result = unsafe { libc::killpg(pgid, libc::SIGKILL) };
     if result != 0 {
         let error = io::Error::last_os_error();
-        assert_eq!(
-            error.raw_os_error(),
-            Some(libc::ESRCH),
-            "kill cargo-queue group: {error}"
-        );
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
     }
+    Ok(())
 }
 
 /// The connection stays open for the lifetime of the command. Closing the
@@ -222,6 +223,23 @@ fn run_with_liveness_connection(fixture: &Fixture, role: &str) -> (Run, UnixStre
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("bound the cleanup check");
     (run, stream)
+}
+
+fn dropping_an_unfinished_run_stops_its_command() {
+    for kill_wrapper in [false, true] {
+        let fixture = Fixture::new();
+        let (run, mut liveness) = run_with_liveness_connection(&fixture, "hold-connection");
+        let pid = run.pid();
+        if kill_wrapper {
+            kill(pid);
+            assert!(wait_until(Instant::now() + TIMEOUT, || run_has_exited(pid)));
+        }
+
+        // A timeout reading a line unwinds the test before it can call finish.
+        drop(run);
+        assert_eq!(liveness.read(&mut [0]).expect("the command should stop"), 0);
+        assert!(!is_alive(&pid.to_string()), "cargo-queue was not reaped");
+    }
 }
 
 fn an_exit_timeout_stops_the_command() {
@@ -313,25 +331,102 @@ fn an_executable_without_a_shebang_fails_to_start() {
     assert_eq!(run.status.code(), Some(126), "{:?}", run.stderr);
 }
 
+/// Keep the waiter from taking the slot while we check its lock.
+fn hold_gate(fixture: &Fixture) -> File {
+    let gate = File::open(fixture.queue().join("gate.lock")).expect("open the gate");
+    assert!(wait_until(Instant::now() + TIMEOUT, || {
+        match gate.try_lock() {
+            Ok(()) => true,
+            Err(TryLockError::WouldBlock) => false,
+            Err(TryLockError::Error(error)) => panic!("lock the gate: {error}"),
+        }
+    }));
+    gate
+}
+
+fn check_locks_released(fixture: &Fixture) {
+    for path in [fixture.queue().join("gate.lock"), fixture.lock()] {
+        File::open(&path)
+            .expect("open the lock")
+            .try_lock()
+            .unwrap_or_else(|error| panic!("lock {} after both runs: {error}", path.display()));
+    }
+}
+
 fn sigterm_reaches_the_command_and_the_lock_outlasts_it() {
     let fixture = Fixture::new();
-    let script = "trap 'echo terminating; sleep 0.2; echo exited >> log; exit 0' TERM; \
-                  echo started; while :; do sleep 0.05; done";
-    let (mut holder, _) = start_script(&fixture, script);
-    let mut waiter = fixture.start(&["--", "sh", "-c", "echo waiter >> log"]);
+    // The trap waits for EOF from finish(). EOF without TERM fails the command.
+    let script = "trap 'echo terminating; read -r release; echo exited >> log; exit 0' TERM; \
+                  echo started; read -r release; exit 86";
+    let (mut holder, started) = start_script(&fixture, script);
+    assert_eq!(started, "started");
+    let waiter = waiting_command(&fixture);
+    let gate = hold_gate(&fixture);
+    send_signal(holder.pid(), "TERM");
+    assert_eq!(holder.stdout_line(), "terminating");
+    let during_term = File::open(fixture.lock())
+        .expect("open the slot")
+        .try_lock();
+    drop(gate);
+
+    let held = holder.finish();
+    let waited = waiter.finish();
+    assert!(
+        matches!(during_term, Err(TryLockError::WouldBlock)),
+        "expected WouldBlock during SIGTERM, got {during_term:?}"
+    );
+    // The trap's `exit 0`: cargo-queue waited for the command instead of dying.
+    assert_eq!(held.status.code(), Some(0));
+    assert!(waited.status.success());
+    assert_eq!(fixture.read("log"), "exited\nwaiter\n");
+    check_locks_released(&fixture);
+}
+
+fn killing_the_wrapper_frees_the_slot_while_its_command_still_runs() {
+    let fixture = Fixture::new();
+    assert!(fixture.start(&["--log"]).finish().status.success());
+    let (holder, _) = fixture.hold(&["log", "first"]);
+    let mut waiter = fixture.start_child("hold", &["log", "second"]);
     assert!(
         waiter
             .stderr_line()
             .starts_with("cargo-queue: waiting for ")
     );
 
-    send_signal(holder.pid(), "TERM");
-    assert_eq!(holder.stdout_line(), "terminating");
-    let held = holder.finish();
-    // The trap's `exit 0`: cargo-queue waited for the command instead of dying.
-    assert_eq!(held.status.code(), Some(0));
+    let gate = hold_gate(&fixture);
+    let slot = File::open(fixture.lock()).expect("open the slot");
+    let killed = holder.pid();
+    kill(killed);
+    let deadline = Instant::now() + TIMEOUT;
+    assert!(wait_until(deadline, || run_has_exited(killed)));
+    let stale = fixture.read("queue/1.holder");
+    assert!(stale.starts_with(&format!("{killed} ")), "{stale}");
+    slot.try_lock()
+        .expect("the killed wrapper released the slot");
+    slot.unlock().expect("let the waiter take the slot");
+    drop(gate);
+
+    let pid = waiter.pid().to_string();
+    waiter
+        .stdout_line()
+        .parse::<u32>()
+        .expect("the waiter's command pid");
+    let note = fixture.read("queue/1.holder");
+    assert!(note.starts_with(&format!("{pid} ")), "{note}");
+    assert!(matches!(slot.try_lock(), Err(TryLockError::WouldBlock)));
+    // Only now give the first command EOF. It can still write while the
+    // second command holds the slot.
+    assert!(!fixture.path("log").exists());
+    assert_eq!(holder.finish().status.signal(), Some(libc::SIGKILL));
+    assert_eq!(fixture.read("log"), "first\n");
     assert!(waiter.finish().status.success());
-    assert_eq!(fixture.read("log"), "exited\nwaiter\n");
+    assert_eq!(fixture.read("log"), "first\nsecond\n");
+    let log = fixture.read("queue/runs.log");
+    assert_eq!(log.lines().count(), 1, "{log}");
+    let fields: Vec<_> = log.split('\t').collect();
+    assert_eq!(fields.len(), 7, "{log}");
+    assert_eq!(fields[3..5], ["0", pid.as_str()], "{log}");
+    check_locks_released(&fixture);
 }
 
 /// Keeps stdout and stderr on pipes so Ctrl-C reaches the process group

@@ -129,7 +129,7 @@ fn set_readonly(path: &Path, readonly: bool) {
 
 /// A running cargo-queue whose output arrives line by line.
 pub struct Run {
-    child: Child,
+    child: Option<Child>,
     stdin: Option<ChildStdin>,
     stdout: Output,
     stderr: Output,
@@ -155,7 +155,7 @@ impl Run {
         let stdout = Output::read(child.stdout.take().expect("piped stdout"));
         let stderr = Output::read(child.stderr.take().expect("piped stderr"));
         Self {
-            child,
+            child: Some(child),
             stdin,
             stdout,
             stderr,
@@ -163,7 +163,7 @@ impl Run {
     }
 
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.child.as_ref().expect("unfinished run").id()
     }
 
     pub fn stdout_line(&mut self) -> String {
@@ -188,18 +188,19 @@ impl Run {
     pub fn finish_with_timeout(mut self, timeout: Duration) -> Result<Finished, String> {
         let deadline = Instant::now() + timeout;
         self.release();
+        let mut child = self.child.take().expect("unfinished run");
         if !wait_until(deadline, || {
             #[cfg(unix)]
             {
-                crate::os::run_has_exited(self.child.id())
+                crate::os::run_has_exited(child.id())
             }
             #[cfg(windows)]
             {
-                self.child.try_wait().expect("poll cargo-queue").is_some()
+                child.try_wait().expect("poll cargo-queue").is_some()
             }
         }) {
-            stop_run(&mut self.child);
-            self.child.wait().expect("reap cargo-queue");
+            stop_run(&mut child);
+            child.wait().expect("reap cargo-queue");
             return Err("cargo-queue did not finish".to_owned());
         }
         let stdout = self.stdout.drain_until(deadline);
@@ -207,9 +208,9 @@ impl Run {
         if matches!(stdout, Err(OutputError::Timeout))
             || matches!(stderr, Err(OutputError::Timeout))
         {
-            stop_run(&mut self.child);
+            stop_run(&mut child);
         }
-        let status = self.child.wait().expect("reap cargo-queue");
+        let status = child.wait().expect("reap cargo-queue");
         match (stdout, stderr) {
             (Ok(stdout), Ok(stderr)) => Ok(Finished {
                 status,
@@ -227,9 +228,22 @@ impl Run {
     }
 }
 
+// A timeout waiting for a line can unwind the test before finish(). Stop
+// the group before the fixture disappears, even if its leader already exited.
+#[cfg(unix)]
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child
+            && crate::os::kill_run_group(child.id()).is_ok()
+        {
+            let _ = child.wait();
+        }
+    }
+}
+
 fn stop_run(child: &mut Child) {
     #[cfg(unix)]
-    crate::os::kill_run_group(child.id());
+    crate::os::kill_run_group(child.id()).expect("kill cargo-queue group");
     #[cfg(windows)]
     child.kill().expect("kill cargo-queue");
 }
@@ -310,14 +324,14 @@ impl Output {
         self.lines.recv_timeout(TIMEOUT)
     }
 
-    fn drain_until(self, deadline: Instant) -> Result<Vec<String>, OutputError> {
+    fn drain_until(&self, deadline: Instant) -> Result<Vec<String>, OutputError> {
         // EOF is signaled separately, so a stream with buffered lines can be
         // recognized as closed even after waiting on the other stream.
         match self
             .done
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
-            Ok(Ok(())) => Ok(self.lines.into_iter().collect()),
+            Ok(Ok(())) => Ok(self.lines.iter().collect()),
             Ok(Err(error)) => Err(OutputError::Read(error)),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(OutputError::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => panic!("output reader stopped before EOF"),
