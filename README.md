@@ -10,6 +10,7 @@ when it exits.
 
 ```bash
 cargo queue test -p some-crate            # any Cargo command
+cargo queue --side test -p some-crate     # may also use the side slot
 cargo-queue -- ./scripts/check.sh         # any command that runs Cargo
 cargo-queue --background -- cargo build   # the same, at lower priority
 ```
@@ -51,18 +52,26 @@ many slots:
 cargo-queue --setup 2
 ```
 
+To keep one main slot for heavy builds and add one side slot for runs marked
+with `--side` (such as a single-crate test or a prebuilt test binary):
+
+```bash
+cargo-queue --setup --side
+```
+
 The slots belong to the queue directory, so every run using that directory
-shares them. `cargo-queue --setup` without a number goes back to one
-slot, which is also what a queue has before any setup. While a slot it would
-remove is in use, it changes nothing and says so; run it again when that run
-has ended.
+shares them. You can combine both, as in `cargo-queue --setup 2 --side`.
+`cargo-queue --setup` without `--side` removes the side slot, and without a
+number goes back to one numbered slot, which is also what a queue has before
+any setup. While any slot it would remove is in use, it changes nothing and
+says so; run it again when that run has ended.
 
 ## Usage
 
 ```text
-cargo queue [--background] <cargo arguments...>
-cargo-queue [--background] -- <command...>
-cargo-queue --setup [<slots>] | --status | --log | --help | --version
+cargo queue [--background] [--side] <cargo arguments...>
+cargo-queue [--background] [--side] -- <command...>
+cargo-queue --setup [<slots>] [--side] | --status | --log | --help | --version
 ```
 
 The first form runs Cargo: `$CARGO`, which Cargo sets for its subcommands, or
@@ -72,7 +81,7 @@ command; everything from the first other argument on is passed through
 unchanged, so `cargo queue test --help` shows Cargo's help.
 
 `--status` and `--log` take no arguments, and `--setup` takes only an
-optional slot count. For example, `cargo queue --status test` exits with status 2 and reports
+optional slot count and optional `--side`. For example, `cargo queue --status test` exits with status 2 and reports
 that `test` was not run.
 
 To use another toolchain, name it before `queue`, as in
@@ -119,7 +128,22 @@ a new run would wait (memory is under pressure)
 When no run is waiting, the `waiting:` line is omitted; when `wait/` cannot
 be read, it prints `waiting: unavailable`. When a slot is otherwise usable
 but earlier waiters hold tickets, the last line prints `a new run would wait
-for an earlier run` (or `for N earlier runs`). The last line is true for that
+for an earlier run` (or `for N earlier runs`). When a side slot is set up,
+`--status` also prints `side slot:` after the numbered slots and adds an
+`a new run with --side ...` line above the final plain-run line:
+
+```text
+$ cargo-queue --status
+queue: /home/me/.cache/cargo-queue
+slot 1: pid 4242 in /home/me/a: cargo build --release (held for 3m12s)
+side slot: free
+waiting: 2 runs, the first for 4m05s: pid 5150 in /home/me/b: cargo test
+memory: under pressure
+a new run with --side would start
+a new run would wait for a free slot
+```
+
+Those verdict lines are true for that
 moment only; nothing is reserved. When another run holds `gate.lock` just
 then, it says that a new run cannot be judged.
 Before the queue is set up, `--status` ends with this message.
@@ -151,8 +175,9 @@ when it is short and does little besides run Cargo."
 | Name | Effect |
 |---|---|
 | `--background` | Lowers the command's priority. On macOS it applies background priority directly (efficiency cores on Apple silicon and low I/O priority), which can make builds much slower; if macOS denies the change (as in some sandboxes), cargo-queue warns on stderr and runs the command without lowering its priority. On Windows it uses the below-normal priority class. Other systems reject it. |
+| `--side` | Allows the run to also use the side slot when one is set up, falling back to numbered slots in ticket order when the side slot is absent, busy or closed. Has no effect without a side slot. Can come before or after `--background`. |
 | `CARGO_QUEUE_DIR` | The directory that holds the queue's files. Defaults to `~/.cache/cargo-queue`. To share a custom queue across projects, use the same absolute path, for example `CARGO_QUEUE_DIR=/path/to/shared-queue`. |
-| `--setup [<slots>]` | Gives the queue that many slots, one without a number, and runs nothing. |
+| `--setup [<slots>] [--side]` | Gives the queue that many numbered slots (one without a number), creates a side slot with `--side` or removes it without `--side`, and runs nothing. |
 | `--status` | Prints the slots, any waiting runs, the memory check and what a new run would do. Creates and changes nothing. |
 | `--log` | Creates `runs.log` in the queue directory, where each later run adds a line, and runs nothing. Leaves a record already there as it is. |
 | `CARGO_QUEUE_HELD` | Set to `1` for the command. A cargo-queue started inside it runs at once instead of waiting for its own ancestor. Remove it when spawning a detached process that needs to queue after the command exits (see Limitations). |
@@ -165,7 +190,7 @@ when it is short and does little besides run Cargo."
 | 128 + N | Signal N ended the command (Unix). |
 | 127 | The command was not found. |
 | 126 | The command could not be started. |
-| 2 | The arguments name no command, put a `+toolchain` after `queue`, give `--setup` something other than a number from 1 up, add arguments after `--status`, `--log` or the slot count, or ask for something this system does not support. |
+| 2 | The arguments name no command, put a `+toolchain` after `queue`, give `--setup` something other than a number from 1 up, add arguments after `--status`, `--log` or `--setup [<slots>] [--side]`, or ask for something this system does not support. |
 | 1 | Another error, such as a lock file or a record that cannot be created, a `--setup` that would remove a slot in use, or `--status`, `--help` or `--version` whose output could not be written. |
 
 cargo-queue keeps going when it cannot write a notice or diagnostic to
@@ -206,9 +231,10 @@ to the queue directory, or one whose cargo-queue was killed.
 ## How it works
 
 Each run that goes holds an exclusive lock on one of the numbered files
-`1.lock`, `2.lock` and so on in the queue directory (`flock` on Unix,
+`1.lock`, `2.lock` and so on (or `side.lock` when `--side` is set up and
+used) in the queue directory (`flock` on Unix,
 `LockFileEx` on Windows), and keeps it until its command exits. It writes a
-note of two lines to the matching `1.holder`, `2.holder` and so on:
+note of two lines to the matching `1.holder`, `2.holder` or `side.holder`:
 
 ```text
 4242 1794476288.487855 1794476289
@@ -239,11 +265,12 @@ cannot write a ticket, as in a read-only sandbox, yields to visible waiters
 that were already in the queue when it first had to wait, but has no place of
 its own.
 
-When its turn comes, a run starts at once when no other run is running.
-Beside other runs, it starts only when all of the following hold:
+When its turn comes, a run starts at once when no other numbered run is
+running. Beside other numbered runs, a run takes a numbered slot only when
+all of the following hold:
 
-- a slot is free;
-- every running run recorded a start about 30 seconds ago or earlier, since a
+- a numbered slot is free;
+- every running numbered run recorded a start about 30 seconds ago or earlier, since a
   build's memory use grows after it starts. A run's start is when it wrote
   its note. A run that could not write its note, as in a sandbox, records
   no start, so no run starts beside it;
@@ -253,6 +280,20 @@ Beside other runs, it starts only when all of the following hold:
   than 10% of the last ten seconds. On Windows, at least 25% of physical
   memory is available. When the system does not tell, as macOS does not
   inside Codex's sandbox, the run does not start beside others.
+
+Runs without `--side` use only numbered slots and ignore the side slot. When
+a side slot is set up (`side.lock`), a run with `--side` prefers it: with no
+numbered run going, it takes the free side slot in ticket order (leaving
+numbered slots open for plain runs); beside running numbered runs, it may
+take the free side slot ahead of earlier tickets once every numbered run
+recorded a start about 30 seconds ago or earlier and the side slot's memory
+check passes. On macOS, the side slot's memory check uses Mach
+`host_statistics64` alone (both inside and outside a sandbox) and opens when
+at least 40% of the pages counted as free, active, inactive or in the
+compressor are outside the compressor. Linux and Windows use the same memory
+check as numbered slots; other Unix systems do not start beside a numbered
+run. If the side slot is absent, busy or unavailable, a `--side` run waits
+for a numbered slot in ticket order and keeps checking the side slot.
 
 A waiting run checks again four times a second. `gate.lock` keeps two runs
 from deciding at once, and keeps `--setup` from changing the slots while one
@@ -296,8 +337,14 @@ shows as "another build".
   waiting runs may print it for a later run or yield a free slot for about
   two seconds per stale ticket ahead. Memory is never read there, so no run
   starts beside another because of it.
-- The memory check sees only the moment a run starts. Builds that grow
-  later can still crowd memory, and running ones are not paused when they do.
+- The memory check (including the side slot's check) sees only the moment a
+  run starts. Builds that grow later can still crowd memory, and running ones
+  are not paused when they do.
+- A run in the side slot does not block numbered slots, so a plain run (or a
+  second `--side` run falling back to a free numbered slot) can start beside
+  an active side run without waiting for a start delay or memory check.
+  `--side` is never inferred from Cargo arguments; passing it for heavy
+  builds or scripts lets two heavy runs overlap.
 - A command stopped with Ctrl-Z keeps the lock until it resumes or ends.
 - On Unix, if cargo-queue itself is killed with SIGKILL, the command keeps
   running without holding the lock.

@@ -35,6 +35,10 @@ pub fn trials() -> Vec<Trial> {
         admin_commands_with_stdout_closed,
         errors_keep_their_exit_code_with_stderr_closed,
         status_shows_the_queue_and_changes_nothing,
+        side_without_setup_uses_only_numbered_slots,
+        setup_alone_adds_and_removes_the_side_slot,
+        the_side_slot_leaves_main_free_and_falls_back_when_busy,
+        only_side_waiters_name_the_busy_side_slot,
         status_setup_and_log_reject_trailing_arguments,
         setup_takes_a_number_of_slots,
         setup_names_the_wait_directory_it_cannot_create,
@@ -497,7 +501,7 @@ fn help_version_and_usage_errors() {
         [format!("cargo-queue {}", env!("CARGO_PKG_VERSION"))]
     );
 
-    for args in [&[][..], &["queue"], &["--background", "--"]] {
+    for args in [&[][..], &["queue"], &["--background", "--"], &["--side"]] {
         let usage = fixture.start(args).finish();
         assert_eq!(usage.status.code(), Some(2), "{args:?}");
         assert!(usage.stderr.iter().any(|line| line == "Usage:"), "{args:?}");
@@ -616,11 +620,170 @@ fn status_shows_the_queue_and_changes_nothing() {
     assert!(holder.finish().status.success());
 }
 
+fn side_without_setup_uses_only_numbered_slots() {
+    let fixture = Fixture::new();
+    let (run, _) = fixture.hold_with_options(&["--side"], &[]);
+    let lines = status_lines(&fixture, false);
+    assert_eq!(lines.len(), 4);
+    assert!(lines[1].starts_with(&format!("slot 1: pid {} ", run.pid())));
+    assert_eq!(lines[3], "a new run would wait for a free slot");
+    assert!(run.finish().status.success());
+    assert!(!fixture.path("queue/side.lock").exists());
+    assert!(!fixture.path("queue/side.holder").exists());
+}
+
+fn setup_alone_adds_and_removes_the_side_slot() {
+    let fixture = Fixture::new();
+    let dir = fixture.queue();
+    let setup = fixture.start(&["--setup", "2", "--side"]).finish();
+    assert!(setup.status.success(), "{:?}", setup.stderr);
+    assert_eq!(
+        setup.stdout,
+        [format!(
+            "cargo-queue: {} has 2 slots and a side slot",
+            dir.display()
+        )]
+    );
+    let (side, _) = fixture.hold_with_options(&["--side"], &[]);
+    let before = fixture.read("queue/side.holder");
+    assert!(before.starts_with(&format!("{} ", side.pid())));
+    let refused = fixture.start(&["--setup"]).finish();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stderr[0].starts_with("cargo-queue: side slot is in use"));
+    assert!(dir.join("2.lock").exists());
+    assert_eq!(fixture.read("queue/side.holder"), before);
+    let keep = fixture.start(&["--side", "--setup"]).finish();
+    assert!(keep.status.success(), "{:?}", keep.stderr);
+    assert_eq!(
+        keep.stdout,
+        [format!(
+            "cargo-queue: {} has 1 slot and a side slot",
+            dir.display()
+        )]
+    );
+    assert!(!dir.join("2.lock").exists());
+    assert_eq!(fixture.read("queue/side.holder"), before);
+    assert!(side.finish().status.success());
+    assert!(fs::read(dir.join("side.holder")).unwrap().is_empty());
+    assert!(fs::read(dir.join("side.lock")).unwrap().is_empty());
+    assert!(fixture.start(&["--setup"]).finish().status.success());
+    assert!(!dir.join("side.lock").exists());
+    assert!(!dir.join("side.holder").exists());
+    assert_eq!(status_lines(&fixture, false).len(), 4);
+}
+
+fn the_side_slot_leaves_main_free_and_falls_back_when_busy() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .start(&["--setup", "--side"])
+            .finish()
+            .status
+            .success()
+    );
+    assert!(fixture.start(&["--log"]).finish().status.success());
+    let idle = status_lines(&fixture, false);
+    assert_eq!(idle[1..3], ["slot 1: free", "side slot: free"]);
+    assert!(idle[3].starts_with("memory: "));
+    assert_eq!(
+        idle[4..],
+        ["a new run with --side would start", "a new run would start"]
+    );
+    let _read_only = ReadOnly::new(fixture.path("queue/side.lock"));
+    let (side, held) = fixture.hold_with_options(&["--side"], &[]);
+    let busy = status_lines(&fixture, false);
+    assert_eq!(busy[1], "slot 1: free");
+    let prefix = format!(
+        "side slot: pid {} in {}: {} (held for ",
+        side.pid(),
+        held.cwd,
+        child_exe()
+    );
+    assert!(busy[2].starts_with(&prefix), "{busy:?}");
+    assert_eq!(busy[4..], idle[4..]);
+    let nested = status_lines(&fixture, true);
+    assert_eq!(nested.len(), 5);
+    assert!(nested[2].starts_with(&prefix));
+    assert_eq!(
+        nested[4],
+        "a run started here would start at once (inside a queued command)"
+    );
+    let (main, _) = fixture.hold_with_options(&["--side"], &[]);
+    let full = status_lines(&fixture, false);
+    assert!(full[1].starts_with(&format!("slot 1: pid {} ", main.pid())));
+    assert!(full[2].starts_with(&prefix));
+    assert_eq!(
+        full[4..],
+        [
+            "a new run with --side would wait for a free slot",
+            "a new run would wait for a free slot"
+        ]
+    );
+    let mut nested = fixture.cargo_queue(&["queue", "--side", "test", "--side"]);
+    nested
+        .env("CARGO_QUEUE_HELD", "1")
+        .env("CARGO", child_exe())
+        .env(ROLE, "print-args");
+    let nested = Run::start(nested).finish();
+    assert!(nested.status.success());
+    assert_eq!(nested.stdout, ["2", r#""test""#, r#""--side""#]);
+    assert!(main.finish().status.success());
+    let side_pid = side.pid().to_string();
+    assert!(side.finish().status.success());
+    let log = fixture.read("queue/runs.log");
+    assert_eq!(log.lines().count(), 2);
+    let fields: Vec<_> = log.lines().last().unwrap().split('\t').collect();
+    assert_eq!(fields.len(), 7);
+    assert_eq!(fields[4], side_pid);
+    assert_eq!(fields[6], child_exe());
+}
+
+fn only_side_waiters_name_the_busy_side_slot() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .start(&["--setup", "--side"])
+            .finish()
+            .status
+            .success()
+    );
+    let (side, _) = fixture.hold_with_options(&["--side"], &[]);
+    let (main, _) = fixture.hold(&[]);
+    let main_name = fixture
+        .read("queue/1.holder")
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    let side_name = fixture
+        .read("queue/side.holder")
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    let mut plain = fixture.start_child("exit", &["0"]);
+    assert_eq!(
+        plain.stderr_line(),
+        format!("cargo-queue: waiting for {main_name}")
+    );
+    let mut light = Run::start(fixture.child_with_options(&["--side"], "exit", &["0"]));
+    assert_eq!(
+        light.stderr_line(),
+        format!("cargo-queue: waiting for 2 runs: {main_name}; {side_name}")
+    );
+    assert!(main.finish().status.success());
+    assert!(plain.finish().status.success());
+    assert!(light.finish().status.success());
+    assert!(side.finish().status.success());
+}
+
 fn status_setup_and_log_reject_trailing_arguments() {
     let fixture = Fixture::new();
     for (args, option, argument) in [
         (&["queue", "--status", "test"][..], "--status", "test"),
         (&["--setup", "2", "test"][..], "--setup", "test"),
+        (&["--setup", "--side", "2"][..], "--setup", "2"),
+        (&["--setup", "2", "--side", "extra"][..], "--setup", "extra"),
         (&["queue", "--log", "test"][..], "--log", "test"),
         (&["--status", "a\nb"][..], "--status", r"a\nb"),
         (&["--setup", "2", "a\r\nb"][..], "--setup", r"a\r\nb"),

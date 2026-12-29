@@ -3,8 +3,9 @@
 //!
 //! The directory holds:
 //! - `N.lock`, held by the run in slot N for as long as its command runs.
-//!   The slots that exist are the runs that may go at once, for every run
-//!   alike; `--setup` creates and removes them;
+//!   All runs may use numbered slots. Only `--setup` removes them;
+//! - `side.lock` and `side.holder`, an optional extra slot for runs with
+//!   `--side`. Only `--setup` creates or removes that slot;
 //! - `N.holder`, the note that run writes when it starts. Its first line is
 //!   for other runs to check: the pid, an incarnation where the OS can
 //!   distinguish processes with the same pid, and the start in seconds since
@@ -23,14 +24,12 @@
 //!   adds a line to it when its command has ended; no run creates or
 //!   shortens it.
 //!
-//! A run yields to earlier waiters while they have a chance to start.
-//! When its turn comes it may start alone. Beside other runs, it
-//! needs a free slot, every running run to have recorded a start `ramp_up`
-//! ago or more, and memory to spare.
-//! A run that could not write its note, as in a sandbox, records no start,
-//! so no run starts beside it.
+//! Numbered slots go to earlier waiters first. To start beside a numbered
+//! run, every numbered run must have recorded a start `ramp_up` ago or more,
+//! and the chosen slot's memory check must pass. A run in the side slot
+//! never holds up a numbered slot.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -43,6 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::platform::{self, Memory};
 
 mod tickets;
+use SlotId::{Numbered, Side};
 use tickets::{Ticket, Tickets};
 
 /// How often the queue is checked, and how long to wait between checks.
@@ -76,6 +76,28 @@ pub struct Queue {
     dir: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SlotId {
+    Numbered(u32),
+    Side,
+}
+
+impl SlotId {
+    fn label(self) -> String {
+        match self {
+            Numbered(n) => format!("slot {n}"),
+            Side => "side slot".to_owned(),
+        }
+    }
+
+    fn file(self, extension: &str) -> String {
+        match self {
+            Numbered(n) => format!("{n}.{extension}"),
+            Side => format!("side.{extension}"),
+        }
+    }
+}
+
 impl Queue {
     /// The queue in `CARGO_QUEUE_DIR`, or `~/.cache/cargo-queue`.
     pub fn from_env() -> io::Result<Self> {
@@ -98,61 +120,73 @@ impl Queue {
         &self.dir
     }
 
-    /// Makes the queue have exactly the slots 1 to `slots`, so that many
-    /// runs may go at once, and creates the files a sandboxed run cannot.
+    /// Sets the numbered slots and optional side slot, and creates the
+    /// files a sandboxed run cannot.
     /// Changes nothing while a slot it would remove is in use: a slot left
     /// behind would stay in use by later runs.
-    pub fn set_up(&self, slots: NonZeroU32) -> io::Result<()> {
+    pub fn set_up(&self, slots: NonZeroU32, side: bool) -> io::Result<()> {
         let Some(_gate) = self.enter_gate()? else {
             return Err(io::Error::other(format!(
                 "another run holds {}; try again",
                 self.dir.join("gate.lock").display()
             )));
         };
-        let surplus: Vec<u32> = self
+        let surplus: Vec<_> = self
             .slot_numbers()?
             .into_iter()
             .filter(|&number| number > slots.get())
+            .map(Numbered)
+            .chain((!side).then_some(Side))
             .collect();
         let mut in_use = Vec::new();
-        for &number in &surplus {
+        for &slot in &surplus {
             // Dropping the file releases the lock again; the gate keeps
             // other runs from taking the slot before it is removed.
-            match self.open_slot(number)?.try_lock() {
+            let Some(lock) = self.open_slot(slot)? else {
+                continue;
+            };
+            match lock.try_lock() {
                 Ok(()) => {}
-                Err(TryLockError::WouldBlock) => in_use.push(number.to_string()),
+                Err(TryLockError::WouldBlock) => in_use.push(slot.label()),
                 Err(TryLockError::Error(error)) => return Err(error),
             }
         }
         if !in_use.is_empty() {
+            if in_use.len() > 1 {
+                return Err(io::Error::other(format!(
+                    "{} are in use, so nothing was changed; try again when their runs have ended",
+                    in_use.join(" and ")
+                )));
+            }
             return Err(io::Error::other(format!(
-                "slot {} is in use, so nothing was changed; try again when its run has ended",
-                in_use.join(" and slot ")
+                "{} is in use, so nothing was changed; try again when its run has ended",
+                in_use[0]
             )));
         }
-        self.replace_slots(&surplus, slots.get()).map_err(|error| {
-            let left = self.slot_numbers().map_or_else(
-                |_| "unknown slots".to_owned(),
-                |numbers| {
-                    let numbers: Vec<_> = numbers.iter().map(u32::to_string).collect();
-                    format!("slots {}", numbers.join(", "))
-                },
-            );
-            io::Error::new(
-                error.kind(),
-                format!("{error}; {} now has {left}", self.dir.display()),
-            )
-        })
+        self.replace_slots(&surplus, slots.get(), side)
+            .map_err(|error| {
+                let left = self.slot_numbers().map_or_else(
+                    |_| "unknown slots".to_owned(),
+                    |numbers| {
+                        let numbers: Vec<_> = numbers.iter().map(u32::to_string).collect();
+                        format!("slots {}", numbers.join(", "))
+                    },
+                );
+                io::Error::new(
+                    error.kind(),
+                    format!("{error}; {} now has {left}", self.dir.display()),
+                )
+            })
     }
 
-    fn replace_slots(&self, surplus: &[u32], slots: u32) -> io::Result<()> {
+    fn replace_slots(&self, surplus: &[SlotId], slots: u32, side: bool) -> io::Result<()> {
         let wait = self.dir.join("wait");
         fs::create_dir_all(&wait).map_err(|error| {
             let message = format!("cannot create {} ({error})", wait.display());
             io::Error::new(error.kind(), message)
         })?;
-        for &number in surplus {
-            for path in [self.lock_path(number), self.holder_path(number)] {
+        for &slot in surplus {
+            for path in [self.lock_path(slot), self.holder_path(slot)] {
                 match fs::remove_file(&path) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => {
                         let message = format!("cannot remove {} ({error})", path.display());
@@ -162,7 +196,10 @@ impl Queue {
                 }
             }
         }
-        (1..=slots).try_for_each(|number| self.create_slot(number).map(drop))
+        (1..=slots)
+            .map(Numbered)
+            .chain(side.then_some(Side))
+            .try_for_each(|slot| self.create_slot(slot).map(drop))
     }
 
     /// Creates `runs.log` unless it exists, so that runs record themselves
@@ -208,10 +245,17 @@ impl Queue {
 
     /// Waits until this run may start, telling the user whom it waits for,
     /// then notes `name` for the runs that queue behind this one.
-    pub fn wait_for_turn(&self, name: &str) -> io::Result<Turn> {
-        self.wait(name, &Timing::REAL, platform::memory, |message| {
-            let _ = writeln!(io::stderr().lock(), "cargo-queue: {message}");
-        })
+    pub fn wait_for_turn(&self, name: &str, side: bool) -> io::Result<Turn> {
+        let side_memory: Option<&dyn Fn() -> Memory> = side.then_some(&platform::side_memory);
+        self.wait(
+            name,
+            &Timing::REAL,
+            platform::memory,
+            side_memory,
+            |message| {
+                let _ = writeln!(io::stderr().lock(), "cargo-queue: {message}");
+            },
+        )
     }
 
     /// Checks the queue every `timing.poll` until this run may start, and
@@ -222,6 +266,7 @@ impl Queue {
         name: &str,
         timing: &Timing,
         mut memory: impl FnMut() -> Memory,
+        side_memory: Option<&dyn Fn() -> Memory>,
         mut report: impl FnMut(String),
     ) -> io::Result<Turn> {
         let waiting = Instant::now();
@@ -231,7 +276,7 @@ impl Queue {
         let queued = SystemTime::now();
         let mut ticket = Ticket::new(self);
         let turn = loop {
-            match self.try_start(name, timing, &mut memory, &mut ticket)? {
+            match self.try_start(name, timing, &mut memory, side_memory, &mut ticket)? {
                 Attempt::Started(slot) => {
                     break Turn {
                         _slot: slot,
@@ -245,11 +290,14 @@ impl Queue {
                 Attempt::Busy => {}
             }
             let message = match next_report {
-                None => Some(format!("waiting for {}", self.describe(blocked.as_ref())?)),
+                None => Some(format!(
+                    "waiting for {}",
+                    self.describe(blocked.as_ref(), side_memory.is_some())?
+                )),
                 Some(at) if Instant::now() >= at => Some(format!(
                     "still waiting after {:.0}s for {}",
                     waiting.elapsed().as_secs_f64(),
-                    self.describe(blocked.as_ref())?
+                    self.describe(blocked.as_ref(), side_memory.is_some())?
                 )),
                 Some(_) => None,
             };
@@ -274,6 +322,7 @@ impl Queue {
         name: &str,
         timing: &Timing,
         memory: &mut impl FnMut() -> Memory,
+        side_memory: Option<&dyn Fn() -> Memory>,
         ticket: &mut Ticket<'_>,
     ) -> io::Result<Attempt> {
         let Some(_gate) = self.enter_gate()? else {
@@ -288,100 +337,76 @@ impl Queue {
         let mut numbers = self.slot_numbers()?;
         if numbers.is_empty() {
             // A queue nobody has set up has one slot.
-            self.create_slot(1)?;
+            self.create_slot(Numbered(1))?;
             numbers.insert(1);
         }
-        let Judgment {
-            running,
-            free,
-            tickets,
-        } = self.judge(&numbers, timing, memory, Some(ticket))?;
-        Ok(match free {
-            // Written before the gate opens, so the next run to decide sees
-            // when this one started.
-            Ok((number, lock)) => {
+        let mut slots = self.scan(&numbers, side_memory.is_some(), Some(ticket))?;
+        let decision = slots.judge(timing, memory, side_memory, Some(ticket));
+        Ok(match decision {
+            Ok(slot) => {
                 ticket.leave();
+                // Write the note before opening the gate so the next run
+                // sees when this one started.
                 Attempt::Started(Slot {
-                    holder: write_holder(&self.holder_path(number), name),
-                    _lock: lock,
+                    holder: write_holder(&self.holder_path(slot), name),
+                    _lock: slots.free.remove(&slot).expect("a chosen slot is locked"),
                 })
             }
             Err(reason) => {
-                ticket.join(tickets, name);
+                if !matches!(reason, Reason::Earlier { .. }) {
+                    ticket.stalled_head = None;
+                }
+                ticket.join(slots.tickets, name);
                 Attempt::Blocked(Blocked {
-                    slots: running,
+                    slots: slots.running.into_keys().collect(),
                     reason,
                 })
             }
         })
     }
 
-    /// Finds the running runs and a slot a new run may take beside them
-    /// now. Only for whoever holds the gate.
-    fn judge(
+    /// Under the gate, keep the first free numbered slot and the free
+    /// side slot locked until the decision. Plain runs never open the latter.
+    fn scan(
         &self,
         numbers: &BTreeSet<u32>,
-        timing: &Timing,
-        memory: &mut impl FnMut() -> Memory,
-        mut ticket: Option<&mut Ticket<'_>>,
-    ) -> io::Result<Judgment> {
-        let mut free = None;
-        let mut running = Vec::new();
-        for &number in numbers {
-            let lock = self.open_slot(number)?;
+        side: bool,
+        ticket: Option<&mut Ticket<'_>>,
+    ) -> io::Result<Slots> {
+        let mut free = BTreeMap::new();
+        let mut running = BTreeMap::new();
+        for slot in numbers
+            .iter()
+            .copied()
+            .map(Numbered)
+            .chain(side.then_some(Side))
+        {
+            let Some(lock) = self.open_slot(slot)? else {
+                continue;
+            };
             match lock.try_lock() {
-                Ok(()) if free.is_none() => free = Some((number, lock)),
-                // Dropping the file releases the lock again.
+                Ok(()) if free.is_empty() || slot == Side => {
+                    free.insert(slot, lock);
+                }
                 Ok(()) => {}
-                Err(TryLockError::WouldBlock) => running.push(number),
+                Err(TryLockError::WouldBlock) => {
+                    running.insert(slot, None);
+                }
                 Err(TryLockError::Error(error)) => return Err(error),
             }
         }
-        let reason = if free.is_none() {
-            Some(Reason::Full)
-        } else if running.is_empty() {
-            None
-        } else {
-            let starts: Option<Vec<_>> = running
-                .iter()
-                .map(|&number| self.note(number).map(|note| note.started))
-                .collect();
-            match starts.and_then(|starts| starts.into_iter().max()) {
-                None => Some(Reason::Unrecorded),
-                // A start time ahead of the clock counts as just now.
-                Some(latest)
-                    if SystemTime::now().duration_since(latest).unwrap_or_default()
-                        < timing.ramp_up =>
-                {
-                    Some(Reason::Starting)
-                }
-                Some(_) => match memory() {
-                    Memory::Spare => None,
-                    Memory::Tight => Some(Reason::Tight),
-                    Memory::Unknown => Some(Reason::Unknown),
-                },
+        // A full queue needs no start times. Status also needs the names
+        // and ages to display, including that of the side run.
+        for (&slot, note) in &mut running {
+            if ticket.is_none() || (!free.is_empty() && slot != Side) {
+                *note = self.note(slot);
             }
-        };
-        // Only time when the slot could actually be taken counts towards
-        // the grace period. Check all the conditions again on every poll.
-        let tickets = Tickets::read(self, ticket.as_deref_mut());
-        let reason = if reason.is_some() {
-            if let Some(ticket) = ticket {
-                ticket.stalled_head = None;
-            }
-            reason
-        } else {
-            tickets.earlier(ticket, timing.grace)
-        };
-        let free = match (reason, free) {
-            (None, Some(free)) => Ok(free),
-            (Some(reason), _) => Err(reason),
-            (None, None) => unreachable!("a queue without a free slot is full"),
-        };
-        Ok(Judgment {
-            running,
+        }
+        Ok(Slots {
             free,
-            tickets,
+            running,
+            now: SystemTime::now(),
+            tickets: Tickets::read(self, ticket),
         })
     }
 
@@ -389,38 +414,48 @@ impl Queue {
     /// nothing and keeps no lock. A run started `inside` a queued command
     /// does not join the queue, so the last line says that instead.
     pub fn status(&self, inside: bool) -> io::Result<String> {
-        self.report(Timing::REAL.ramp_up, platform::memory(), inside)
+        self.report(
+            Timing::REAL.ramp_up,
+            platform::memory(),
+            platform::side_memory,
+            inside,
+        )
     }
 
-    fn report(&self, ramp_up: Duration, memory: Memory, inside: bool) -> io::Result<String> {
+    fn report(
+        &self,
+        ramp_up: Duration,
+        memory: Memory,
+        side_memory: impl Fn() -> Memory,
+        inside: bool,
+    ) -> io::Result<String> {
         let mut lines = vec![format!("queue: {}", self.dir.display())];
         let memory_line = match memory {
             Memory::Spare => "memory: to spare",
             Memory::Tight => "memory: under pressure",
             Memory::Unknown => "memory: unavailable",
         };
-        let inspection = self.inspect(&mut lines, ramp_up, memory)?;
-        let verdict = if inside {
-            "a run started here would start at once (inside a queued command)".to_owned()
+        let inspection = self.inspect(&mut lines, ramp_up, memory, &side_memory)?;
+        lines.push(memory_line.to_owned());
+        if inside {
+            lines.push(
+                "a run started here would start at once (inside a queued command)".to_owned(),
+            );
         } else {
             let verdict = match inspection {
                 Inspection::NotSetUp => "would start if it can create the queue's files; \
                     where it cannot, run `cargo-queue --setup` outside the sandbox first"
                     .to_owned(),
                 Inspection::Busy => "cannot be judged now: another run holds gate.lock".to_owned(),
-                Inspection::Judged(None) => "would start".to_owned(),
-                Inspection::Judged(Some(Reason::Full)) => "would wait for a free slot".to_owned(),
-                Inspection::Judged(Some(Reason::Earlier { count: 1, .. })) => {
-                    "would wait for an earlier run".to_owned()
+                Inspection::Judged { plain, side } => {
+                    if let Some(side) = side {
+                        lines.push(format!("a new run with --side {}", verdict(side)));
+                    }
+                    verdict(plain)
                 }
-                Inspection::Judged(Some(Reason::Earlier { count, .. })) => {
-                    format!("would wait for {count} earlier runs")
-                }
-                Inspection::Judged(Some(reason)) => format!("would wait{}", reason.suffix()),
             };
-            format!("a new run {verdict}")
-        };
-        lines.extend([memory_line.to_owned(), verdict]);
+            lines.push(format!("a new run {verdict}"));
+        }
         Ok(lines.join("\n"))
     }
 
@@ -431,6 +466,7 @@ impl Queue {
         lines: &mut Vec<String>,
         ramp_up: Duration,
         memory: Memory,
+        side_memory: &dyn Fn() -> Memory,
     ) -> io::Result<Inspection> {
         let path = self.dir.join("gate.lock");
         let gate = match File::open(&path) {
@@ -451,26 +487,19 @@ impl Queue {
             ramp_up,
             ..Timing::REAL
         };
-        let Judgment {
-            running,
-            free,
-            tickets,
-        } = self.judge(&numbers, &timing, &mut || memory, None)?;
+        let slots = self.scan(&numbers, true, None)?;
         for number in numbers {
-            let state = if !running.contains(&number) {
-                "free".to_owned()
-            } else if let Some(note) = self.note(number) {
-                match SystemTime::now().duration_since(note.started) {
-                    Ok(held) => format!("{} (held for {})", note.name, elapsed(held)),
-                    Err(_) => note.name,
-                }
-            } else {
-                "in use by a run that left no note".to_owned()
-            };
-            lines.push(format!("slot {number}: {state}"));
+            lines.push(slots.line(Numbered(number)));
         }
-        lines.extend(tickets.line(SystemTime::now()));
-        Ok(Inspection::Judged(free.err()))
+        let side = if slots.free.contains_key(&Side) || slots.running.contains_key(&Side) {
+            lines.push(slots.line(Side));
+            Some(slots.judge(&timing, || memory, Some(side_memory), None))
+        } else {
+            None
+        };
+        lines.extend(slots.tickets.line(slots.now));
+        let plain = slots.judge(&timing, || memory, None, None);
+        Ok(Inspection::Judged { plain, side })
     }
 
     /// Takes `gate.lock`, creating it if need be, unless another run keeps
@@ -479,14 +508,14 @@ impl Queue {
         keep_gate(open_or_create(&self.dir.join("gate.lock"))?)
     }
 
-    /// The note of the run in slot `number`, if it wrote one.
-    fn note(&self, number: u32) -> Option<Note> {
-        Note::read(&fs::read_to_string(self.holder_path(number)).ok()?)
+    /// The note of the run in this slot, if it wrote one.
+    fn note(&self, slot: SlotId) -> Option<Note> {
+        Note::read(&fs::read_to_string(self.holder_path(slot)).ok()?)
     }
 
     /// Whom a run waits for and why, for its messages. Without a decision
     /// yet, the runs whose notes count stand in.
-    fn describe(&self, blocked: Option<&Blocked>) -> io::Result<String> {
+    fn describe(&self, blocked: Option<&Blocked>, side: bool) -> io::Result<String> {
         if let Some(blocked) = blocked
             && let Reason::Earlier { name, .. } = &blocked.reason
         {
@@ -496,15 +525,17 @@ impl Queue {
             Some(blocked) => blocked
                 .slots
                 .iter()
-                .map(|&number| {
-                    self.note(number)
+                .map(|&slot| {
+                    self.note(slot)
                         .map_or_else(|| "another build".to_owned(), |note| note.name)
                 })
                 .collect(),
             None => self
                 .slot_numbers()?
                 .into_iter()
-                .filter_map(|number| self.note(number))
+                .map(Numbered)
+                .chain(side.then_some(Side))
+                .filter_map(|slot| self.note(slot))
                 .map(|note| note.name)
                 .collect(),
         };
@@ -517,7 +548,7 @@ impl Queue {
         Ok(format!("{holders}{reason}"))
     }
 
-    /// The slots that exist.
+    /// The numbered slots that exist.
     fn slot_numbers(&self) -> io::Result<BTreeSet<u32>> {
         let mut numbers = BTreeSet::new();
         for entry in fs::read_dir(&self.dir)? {
@@ -532,23 +563,27 @@ impl Queue {
         Ok(numbers)
     }
 
-    /// Opens the lock of a slot that exists; whoever holds the gate keeps
-    /// `--setup` from removing it meanwhile.
-    fn open_slot(&self, number: u32) -> io::Result<File> {
-        let path = self.lock_path(number);
-        File::open(&path).map_err(|error| cannot_open(&path, error))
+    /// Only the side slot may be absent. Numbered slots were listed
+    /// under the same gate that keeps setup from removing them.
+    fn open_slot(&self, slot: SlotId) -> io::Result<Option<File>> {
+        let path = self.lock_path(slot);
+        match File::open(&path) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if slot == Side && error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(cannot_open(&path, error)),
+        }
     }
 
-    fn create_slot(&self, number: u32) -> io::Result<File> {
-        open_or_create(&self.lock_path(number))
+    fn create_slot(&self, slot: SlotId) -> io::Result<File> {
+        open_or_create(&self.lock_path(slot))
     }
 
-    fn lock_path(&self, number: u32) -> PathBuf {
-        self.dir.join(format!("{number}.lock"))
+    fn lock_path(&self, slot: SlotId) -> PathBuf {
+        self.dir.join(slot.file("lock"))
     }
 
-    fn holder_path(&self, number: u32) -> PathBuf {
-        self.dir.join(format!("{number}.holder"))
+    fn holder_path(&self, slot: SlotId) -> PathBuf {
+        self.dir.join(slot.file("holder"))
     }
 }
 
@@ -675,22 +710,99 @@ impl Note {
     }
 }
 
-/// The running runs' slots and, unless a new run must wait, the free slot
-/// it may take with the lock on it.
-struct Judgment {
-    running: Vec<u32>,
-    free: Result<(u32, File), Reason>,
+/// The slots and tickets seen in one pass under the gate. Status judges
+/// both kinds of run from this same snapshot.
+struct Slots {
+    free: BTreeMap<SlotId, File>,
+    running: BTreeMap<SlotId, Option<Note>>,
     tickets: Tickets,
+    now: SystemTime,
+}
+
+impl Slots {
+    fn judge(
+        &self,
+        timing: &Timing,
+        memory: impl FnOnce() -> Memory,
+        side_memory: Option<&dyn Fn() -> Memory>,
+        ticket: Option<&mut Ticket<'_>>,
+    ) -> Result<SlotId, Reason> {
+        let main = self.free.keys().copied().find(|slot| *slot != Side);
+        let side = side_memory.filter(|_| self.free.contains_key(&Side));
+        if main.is_none() && side.is_none() {
+            return Err(Reason::Full);
+        }
+
+        let mut latest = None;
+        for (&slot, note) in &self.running {
+            if slot != Side {
+                let start = note.as_ref().ok_or(Reason::Unrecorded)?.started;
+                latest = latest.max(Some(start));
+            }
+        }
+        let slot = if let Some(start) = latest {
+            // A start time ahead of the clock counts as just now.
+            if self.now.duration_since(start).unwrap_or_default() < timing.ramp_up {
+                return Err(Reason::Starting);
+            }
+            // A side run beside a numbered run takes nothing from waiters
+            // for numbered slots. If it cannot, try the normal queue.
+            let reason = match side.map(|check| check()) {
+                Some(Memory::Spare) => return Ok(Side),
+                Some(Memory::Tight) => Reason::Tight,
+                Some(Memory::Unknown) => Reason::Unknown,
+                None => Reason::Full,
+            };
+            let number = main.ok_or(reason)?;
+            match memory() {
+                Memory::Spare => number,
+                Memory::Tight => return Err(Reason::Tight),
+                Memory::Unknown => return Err(Reason::Unknown),
+            }
+        } else if side.is_some() {
+            Side
+        } else {
+            main.ok_or(Reason::Full)?
+        };
+        // With no numbered run, even a side run must yield. Otherwise it
+        // could start just as the oldest waiter takes the idle main slot.
+        match self.tickets.earlier(ticket, timing.grace) {
+            Some(reason) => Err(reason),
+            None => Ok(slot),
+        }
+    }
+
+    fn line(&self, slot: SlotId) -> String {
+        let state = match self.running.get(&slot) {
+            None => "free".to_owned(),
+            Some(None) => "in use by a run that left no note".to_owned(),
+            Some(Some(note)) => match self.now.duration_since(note.started) {
+                Ok(held) => format!("{} (held for {})", note.name, elapsed(held)),
+                Err(_) => note.name.clone(),
+            },
+        };
+        format!("{}: {state}", slot.label())
+    }
 }
 
 /// How far `--status` could look.
 enum Inspection {
-    /// No run has created the queue's files yet.
     NotSetUp,
-    /// Another run has kept `gate.lock` for too long.
     Busy,
-    /// Why a new run would wait, if it would.
-    Judged(Option<Reason>),
+    Judged {
+        plain: Result<SlotId, Reason>,
+        side: Option<Result<SlotId, Reason>>,
+    },
+}
+
+fn verdict(result: Result<SlotId, Reason>) -> String {
+    match result {
+        Ok(_) => "would start".to_owned(),
+        Err(Reason::Full) => "would wait for a free slot".to_owned(),
+        Err(Reason::Earlier { count: 1, .. }) => "would wait for an earlier run".to_owned(),
+        Err(Reason::Earlier { count, .. }) => format!("would wait for {count} earlier runs"),
+        Err(reason) => format!("would wait{}", reason.suffix()),
+    }
 }
 
 enum Attempt {
@@ -702,7 +814,7 @@ enum Attempt {
 
 /// Why a run cannot start yet, and the slots of the runs it waits for.
 struct Blocked {
-    slots: Vec<u32>,
+    slots: Vec<SlotId>,
     reason: Reason,
 }
 
@@ -856,7 +968,13 @@ mod tests {
     }
 
     fn set_up(queue: &Queue, slots: u32) -> io::Result<()> {
-        queue.set_up(NonZeroU32::new(slots).expect("at least one slot"))
+        queue.set_up(NonZeroU32::new(slots).expect("at least one slot"), false)
+    }
+
+    fn with_side(dir: &TempDir, slots: u32) -> Queue {
+        let queue = bare_queue(dir);
+        queue.set_up(NonZeroU32::new(slots).unwrap(), true).unwrap();
+        queue
     }
 
     fn files(queue: &Queue) -> Vec<String> {
@@ -896,6 +1014,7 @@ mod tests {
                 &name(command),
                 &timing(Duration::ZERO),
                 || Memory::Spare,
+                None,
                 report,
             )
             .expect("a turn")
@@ -911,6 +1030,7 @@ mod tests {
                 &name,
                 &timing(ramp_up),
                 || memory,
+                None,
                 |message| {
                     sender.send(message).expect("collect the message");
                 },
@@ -925,13 +1045,13 @@ mod tests {
 
     /// The name in slot `number`'s note, whoever wrote it.
     fn holder(queue: &Queue, number: u32) -> String {
-        let note = fs::read_to_string(queue.holder_path(number)).expect("read the note");
+        let note = fs::read_to_string(queue.holder_path(Numbered(number))).expect("read the note");
         note.lines().nth(1).unwrap_or_default().to_owned()
     }
 
     /// Makes the run in slot `number` look as if it started long ago.
     fn age(queue: &Queue, number: u32) {
-        let path = queue.holder_path(number);
+        let path = queue.holder_path(Numbered(number));
         let note = fs::read_to_string(&path).expect("read the note");
         let (writer, name) = note.split_once('\n').expect("a note of two lines");
         let (process, _started) = writer.rsplit_once(' ').expect("a start");
@@ -991,8 +1111,268 @@ mod tests {
     /// One poll without sleeping, so tests can choose which waiter goes next.
     fn poll(queue: &Queue, command: &str, ticket: &mut Ticket<'_>) -> Attempt {
         queue
-            .try_start(command, &Timing::REAL, &mut || Memory::Unknown, ticket)
+            .try_start(
+                command,
+                &Timing::REAL,
+                &mut || Memory::Unknown,
+                None,
+                ticket,
+            )
             .expect("check the queue")
+    }
+
+    #[test]
+    fn side_waits_for_all_numbered_starts_and_uses_its_own_memory_check() {
+        let dir = queue_dir();
+        let queue = with_side(&dir, 2);
+        let _one = start(&queue, "one");
+        let _two = start(&queue, "two");
+        age(&queue, 1);
+        let mut earlier = Ticket::new(&queue);
+        assert!(matches!(
+            poll(&queue, "earlier", &mut earlier),
+            Attempt::Blocked(_)
+        ));
+        let mut run = Ticket::new(&queue);
+        let check = |run: &mut Ticket<'_>, side| {
+            queue
+                .try_start(
+                    "light",
+                    &timing(FOREVER),
+                    &mut || panic!("main is full"),
+                    Some(&|| side),
+                    run,
+                )
+                .unwrap()
+        };
+        let report = |side| {
+            queue
+                .report(FOREVER, Memory::Spare, || side, false)
+                .unwrap()
+        };
+        for (side, reason) in [
+            (Memory::Spare, "another run is still starting"),
+            (Memory::Tight, "memory is under pressure"),
+            (Memory::Unknown, "memory information is unavailable"),
+        ] {
+            let status = report(side);
+            assert!(status.ends_with(&format!(
+                "a new run with --side would wait ({reason})\na new run would wait for a free slot"
+            )), "{status}");
+            let Attempt::Blocked(blocked) = check(&mut run, side) else {
+                panic!("expected to wait: {reason}");
+            };
+            assert_eq!(
+                queue.describe(Some(&blocked), true).unwrap(),
+                format!("2 runs: {}; {} ({reason})", name("one"), name("two"))
+            );
+            age(&queue, 2);
+        }
+        let path = queue.holder_path(Numbered(1));
+        let note = fs::read(&path).unwrap();
+        fs::write(&path, "").unwrap();
+        assert!(matches!(
+            check(&mut run, Memory::Spare),
+            Attempt::Blocked(Blocked {
+                reason: Reason::Unrecorded,
+                ..
+            })
+        ));
+        fs::write(&path, note).unwrap();
+
+        let first = queue.dir.join("wait/1.wait");
+        let second = queue.dir.join("wait/2.wait");
+        assert!(second.exists());
+        let status = queue
+            .report(FOREVER, Memory::Tight, || Memory::Spare, false)
+            .unwrap();
+        assert!(
+            status.contains("side slot: free\nwaiting: 2 runs, the first for "),
+            "{status}"
+        );
+        assert!(status.ends_with("memory: under pressure\na new run with --side would start\na new run would wait for a free slot"), "{status}");
+        let Attempt::Started(_slot) = check(&mut run, Memory::Spare) else {
+            panic!("the open side slot should pass the earlier ticket");
+        };
+        assert_eq!(queue.note(Side).unwrap().name, "light");
+        assert!(first.exists());
+        assert!(!second.exists());
+    }
+
+    #[test]
+    fn a_waiter_can_switch_to_the_side_slot_while_a_numbered_slot_is_free() {
+        let dir = queue_dir();
+        let queue = with_side(&dir, 2);
+        let _main = start(&queue, "main");
+        age(&queue, 1);
+        let mut older = Ticket::new(&queue);
+        assert!(matches!(
+            poll(&queue, "older", &mut older),
+            Attempt::Blocked(_)
+        ));
+        let mut run = Ticket::new(&queue);
+        let check = |run: &mut Ticket<'_>, side| {
+            queue
+                .try_start(
+                    "light",
+                    &Timing::REAL,
+                    &mut || Memory::Spare,
+                    Some(&|| side),
+                    run,
+                )
+                .unwrap()
+        };
+        assert!(matches!(
+            check(&mut run, Memory::Unknown),
+            Attempt::Blocked(Blocked {
+                reason: Reason::Earlier { .. },
+                ..
+            })
+        ));
+        let status = queue
+            .report(Timing::REAL.ramp_up, Memory::Spare, || Memory::Spare, false)
+            .unwrap();
+        assert!(
+            status.ends_with(
+                "a new run with --side would start\na new run would wait for 2 earlier runs"
+            ),
+            "{status}"
+        );
+        let Attempt::Started(_side) = check(&mut run, Memory::Spare) else {
+            panic!("the side slot is open now");
+        };
+        assert_eq!(queue.note(Side).unwrap().name, "light");
+        assert!(queue.note(Numbered(2)).is_none());
+        assert!(queue.dir.join("wait/1.wait").exists());
+        assert!(!queue.dir.join("wait/2.wait").exists());
+    }
+
+    #[test]
+    fn a_closed_side_gate_falls_back_to_the_numbered_queue_in_order() {
+        let dir = queue_dir();
+        let queue = with_side(&dir, 2);
+        let _one = start(&queue, "one");
+        age(&queue, 1);
+        let mut run = Ticket::new(&queue);
+        let check = |run: &mut Ticket<'_>, main| {
+            queue
+                .try_start(
+                    "light",
+                    &Timing::REAL,
+                    &mut || main,
+                    Some(&|| Memory::Tight),
+                    run,
+                )
+                .unwrap()
+        };
+        let report = || {
+            queue
+                .report(Duration::ZERO, Memory::Spare, || Memory::Tight, false)
+                .unwrap()
+        };
+        assert!(report().ends_with("a new run with --side would start\na new run would start"));
+        let mut earlier = Ticket::new(&queue);
+        assert!(matches!(
+            poll(&queue, "earlier", &mut earlier),
+            Attempt::Blocked(_)
+        ));
+        assert!(report().ends_with(
+            "a new run with --side would wait for an earlier run\n\
+             a new run would wait for an earlier run"
+        ));
+        assert!(matches!(
+            check(&mut run, Memory::Spare),
+            Attempt::Blocked(Blocked {
+                reason: Reason::Earlier { .. },
+                ..
+            })
+        ));
+        assert!(run.stalled_head.is_some());
+        assert!(matches!(
+            check(&mut run, Memory::Tight),
+            Attempt::Blocked(Blocked {
+                reason: Reason::Tight,
+                ..
+            })
+        ));
+        assert!(run.stalled_head.is_none());
+        drop(earlier);
+        let Attempt::Started(_slot) = check(&mut run, Memory::Spare) else {
+            panic!("a numbered slot is available");
+        };
+        assert_eq!(holder(&queue, 2), "light");
+        assert!(!queue.holder_path(Side).exists());
+        assert!(!queue.dir.join("wait/2.wait").exists());
+    }
+
+    #[test]
+    fn a_side_run_yields_when_the_last_numbered_run_ends() {
+        let dir = queue_dir();
+        let queue = with_side(&dir, 1);
+        let holder = start(&queue, "main");
+        let mut older = Ticket::new(&queue);
+        assert!(matches!(
+            poll(&queue, "older", &mut older),
+            Attempt::Blocked(_)
+        ));
+        drop(holder);
+        let status = queue.status(false).unwrap();
+        assert!(
+            status.contains("slot 1: free\nside slot: free\nwaiting: 1 run,"),
+            "{status}"
+        );
+        assert!(status.ends_with("a new run with --side would wait for an earlier run\na new run would wait for an earlier run"), "{status}");
+        let mut run = Ticket::new(&queue);
+        let check = |run: &mut Ticket<'_>| {
+            queue
+                .try_start(
+                    "light",
+                    &Timing::REAL,
+                    &mut || panic!("idle"),
+                    Some(&|| panic!("idle")),
+                    run,
+                )
+                .unwrap()
+        };
+        let Attempt::Blocked(blocked) = check(&mut run) else {
+            panic!("the earlier run has first choice");
+        };
+        assert_eq!(
+            queue.describe(Some(&blocked), true).unwrap(),
+            "older (it joined the queue earlier)"
+        );
+        assert!(queue.status(false).unwrap().ends_with("a new run with --side would wait for 2 earlier runs\na new run would wait for 2 earlier runs"));
+        drop(older);
+        let Attempt::Started(_slot) = check(&mut run) else {
+            panic!("now first")
+        };
+        assert_eq!(queue.note(Side).unwrap().name, "light");
+        assert!(queue.note(Numbered(1)).is_none());
+    }
+
+    #[test]
+    fn setup_checks_all_surplus_slots_before_removing_any() {
+        let dir = queue_dir();
+        let queue = with_side(&dir, 3);
+        let side = queue.wait_for_turn("light", true).unwrap();
+        let _one = start(&queue, "one");
+        let two = start(&queue, "two");
+        let before = files(&queue);
+        let error = set_up(&queue, 1).unwrap_err().to_string();
+        assert!(
+            error.contains("slot 2") && error.contains("side slot"),
+            "{error}"
+        );
+        assert_eq!(files(&queue), before);
+        drop(two);
+        let error = set_up(&queue, 1).unwrap_err().to_string();
+        assert!(error.starts_with("side slot is in use"), "{error}");
+        assert_eq!(files(&queue), before);
+        queue.set_up(NonZeroU32::MIN, true).unwrap();
+        assert_eq!(queue.note(Side).unwrap().name, "light");
+        drop(side);
+        set_up(&queue, 1).unwrap();
+        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock", "wait"]);
     }
 
     #[test]
@@ -1021,7 +1401,7 @@ mod tests {
                 panic!("the earlier waiter must go first");
             };
             assert_eq!(
-                queue.describe(Some(&blocked)).unwrap(),
+                queue.describe(Some(&blocked), false).unwrap(),
                 format!("{} (it joined the queue earlier)", name("second"))
             );
             assert_eq!(fs::read_to_string(&head).unwrap(), note);
@@ -1077,7 +1457,7 @@ mod tests {
                 panic!("the original waiter still has priority");
             };
             assert_eq!(
-                queue.describe(Some(&blocked)).unwrap(),
+                queue.describe(Some(&blocked), false).unwrap(),
                 "first (it joined the queue earlier)"
             );
         }
@@ -1158,7 +1538,7 @@ mod tests {
         };
         let check = |ticket: &mut Ticket<'_>| {
             queue
-                .try_start("run", &timing, &mut || Memory::Unknown, ticket)
+                .try_start("run", &timing, &mut || Memory::Unknown, None, ticket)
                 .unwrap()
         };
         assert!(matches!(check(&mut run), Attempt::Blocked(_)));
@@ -1255,7 +1635,7 @@ mod tests {
         let mut last = Ticket::new(&queue);
         let poll = |ticket: &mut Ticket<'_>, ramp_up, memory| {
             queue
-                .try_start("last", &timing(ramp_up), &mut || memory, ticket)
+                .try_start("last", &timing(ramp_up), &mut || memory, None, ticket)
                 .unwrap()
         };
         let eligible = |ticket: &mut Ticket<'_>| poll(ticket, Duration::ZERO, Memory::Spare);
@@ -1293,7 +1673,13 @@ mod tests {
         let join = || {
             let mut ticket = Ticket::new(&queue);
             let attempt = queue
-                .try_start("second", &Timing::REAL, &mut || Memory::Spare, &mut ticket)
+                .try_start(
+                    "second",
+                    &Timing::REAL,
+                    &mut || Memory::Spare,
+                    None,
+                    &mut ticket,
+                )
                 .unwrap();
             assert!(matches!(attempt, Attempt::Blocked(_)));
             ticket
@@ -1358,7 +1744,7 @@ mod tests {
         );
 
         let renamed = Note::write(&name("renamed")).expect("a note");
-        fs::write(queue.holder_path(1), renamed).expect("change the note");
+        fs::write(queue.holder_path(Numbered(1)), renamed).expect("change the note");
         waiter.until(&format!("s for {}", name("renamed")));
         drop(first);
         let _second = waiter.reported_turn();
@@ -1375,6 +1761,7 @@ mod tests {
                 &name("first"),
                 &timing(FOREVER),
                 &mut unknown,
+                None,
                 &mut Ticket::new(&queue),
             )
             .expect("an attempt");
@@ -1442,7 +1829,7 @@ mod tests {
         let dir = queue_dir();
         let queue = queue(&dir, 2);
         let first = start(&queue, "first");
-        fs::write(queue.holder_path(1), "").expect("clear the note");
+        fs::write(queue.holder_path(Numbered(1)), "").expect("clear the note");
         let waiter = wait(&queue, "second", Duration::ZERO, Memory::Spare);
         assert_eq!(
             waiter.message(),
@@ -1499,7 +1886,7 @@ mod tests {
             let dir = queue_dir();
             let queue = queue(&dir, 2);
             let first = start(&queue, "first");
-            fs::write(queue.holder_path(1), stale).expect("leave a stale note");
+            fs::write(queue.holder_path(Numbered(1)), stale).expect("leave a stale note");
             let waiter = wait(&queue, "second", Duration::ZERO, Memory::Spare);
             assert_eq!(
                 waiter.message(),
@@ -1544,7 +1931,7 @@ mod tests {
         let dir = queue_dir();
         let queue = bare_queue(&dir);
         fs::create_dir(&queue.dir).expect("create the queue");
-        fs::write(queue.lock_path(3), "").expect("leave a gap before slot 3");
+        fs::write(queue.lock_path(Numbered(3)), "").expect("leave a gap before slot 3");
         set_up(&queue, 4).expect("grow the queue");
         assert_eq!(
             files(&queue),
@@ -1620,7 +2007,7 @@ mod tests {
             error.to_string().ends_with("gate.lock; try again"),
             "{error}"
         );
-        assert!(queue.lock_path(2).exists());
+        assert!(queue.lock_path(Numbered(2)).exists());
     }
 
     /// A slot left behind would keep letting a second run go.
@@ -1650,7 +2037,7 @@ mod tests {
         let at = format!("queue: {}", queue.dir.display());
         let report = |memory| {
             queue
-                .report(Duration::ZERO, memory, false)
+                .report(Duration::ZERO, memory, || panic!("no side slot"), false)
                 .expect("a report")
         };
         assert_eq!(
@@ -1699,7 +2086,12 @@ mod tests {
         // Inside a queued command the same queue is shown, but a run
         // started there does not wait for it.
         let inside = queue
-            .report(Duration::ZERO, Memory::Spare, true)
+            .report(
+                Duration::ZERO,
+                Memory::Spare,
+                || panic!("no side slot"),
+                true,
+            )
             .expect("a report");
         assert_eq!(inside.lines().count(), 5, "{inside}");
         assert!(
@@ -1710,7 +2102,7 @@ mod tests {
             "{inside}"
         );
 
-        fs::write(queue.holder_path(2), "").expect("clear the note");
+        fs::write(queue.holder_path(Numbered(2)), "").expect("clear the note");
         drop(first);
         assert!(report(Memory::Spare).ends_with(
             "slot 1: free\nslot 2: in use by a run that left no note\nmemory: to spare\n\
@@ -1834,7 +2226,12 @@ mod tests {
         gate.lock().expect("hold the gate");
         assert_eq!(
             queue
-                .report(Duration::ZERO, Memory::Spare, false)
+                .report(
+                    Duration::ZERO,
+                    Memory::Spare,
+                    || panic!("no side slot"),
+                    false
+                )
                 .expect("a report"),
             format!(
                 "queue: {}\nmemory: to spare\n\

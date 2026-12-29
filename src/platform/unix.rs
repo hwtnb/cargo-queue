@@ -270,6 +270,72 @@ pub fn incarnation(pid: u32) -> Option<String> {
         .then(|| "exists".to_owned())
 }
 
+#[cfg(not(target_os = "macos"))]
+pub use memory as side_memory;
+
+/// The side slot uses Mach even outside a sandbox, so it needs no sysctl.
+#[cfg(target_os = "macos")]
+#[allow(
+    deprecated,
+    reason = "libc still provides the Mach host and task ports"
+)]
+pub fn side_memory() -> Memory {
+    // libc exposes the statistics call but not the matching port release.
+    unsafe extern "C" {
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+
+    // SAFETY: All fields are integers. Older kernels may fill only the
+    // first part of this structure, so initialize the rest too.
+    let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: mach_host_self returns a send right in this task. The
+    // writable buffer holds count integer_t words. Release that right
+    // after the call even if the kernel refused the request.
+    let result = unsafe {
+        let host = libc::mach_host_self();
+        if host == 0 {
+            return Memory::Unknown;
+        }
+        let result = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            (&raw mut stats).cast(),
+            &raw mut count,
+        );
+        mach_port_deallocate(libc::mach_task_self(), host);
+        result
+    };
+    let required = std::mem::offset_of!(libc::vm_statistics64, compressor_page_count)
+        + size_of::<libc::natural_t>();
+    if result != libc::KERN_SUCCESS || (count as usize) < required / size_of::<libc::integer_t>() {
+        return Memory::Unknown;
+    }
+    classify_side_memory(
+        stats.free_count,
+        stats.active_count,
+        stats.inactive_count,
+        stats.compressor_page_count,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn classify_side_memory(free: u32, active: u32, inactive: u32, compressor: u32) -> Memory {
+    // Mach already includes speculative pages in free_count.
+    let outside = u128::from(free) + u128::from(active) + u128::from(inactive);
+    let total = outside + u128::from(compressor);
+    if total == 0 {
+        Memory::Unknown
+    } else if outside * 100 / total >= 40 {
+        Memory::Spare
+    } else {
+        Memory::Tight
+    }
+}
+
 /// Spare when memory pressure is normal and at least a quarter of memory is
 /// free; the Codex sandbox hides both.
 #[cfg(target_os = "macos")]
@@ -415,7 +481,7 @@ mod linux {
     }
 }
 
-/// Other systems are not read, so no build starts beside another.
+/// Other systems are not read, so no build starts beside a numbered run.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn memory() -> Memory {
     Memory::Unknown
@@ -523,6 +589,25 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_side_slot_needs_forty_percent_outside_the_compressor() {
+        assert_eq!(classify_side_memory(0, 0, 0, 0), Memory::Unknown);
+        assert_eq!(classify_side_memory(0, 0, 0, 1), Memory::Tight);
+        assert_eq!(classify_side_memory(9, 20, 10, 61), Memory::Tight);
+        assert_eq!(classify_side_memory(10, 20, 10, 60), Memory::Spare);
+        assert_eq!(
+            classify_side_memory(u32::MAX, 1, 1, u32::MAX),
+            Memory::Spare
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mach_reports_memory_for_the_side_slot() {
+        assert_ne!(side_memory(), Memory::Unknown);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

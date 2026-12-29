@@ -147,6 +147,8 @@ pub fn incarnation(pid: u32) -> Option<String> {
     })
 }
 
+pub use memory as side_memory;
+
 /// Spare when at least a quarter of physical memory is available.
 pub fn memory() -> Memory {
     let mut status = MEMORYSTATUSEX {

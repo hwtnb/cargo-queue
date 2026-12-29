@@ -22,11 +22,13 @@ mod windows;
 
 #[cfg(unix)]
 pub use unix::{
-    Supervision, background, exit_code, incarnation, memory, owner_only, without_waiting,
+    Supervision, background, exit_code, incarnation, memory, owner_only, side_memory,
+    without_waiting,
 };
 #[cfg(windows)]
 pub use windows::{
-    Supervision, background, exit_code, incarnation, memory, owner_only, without_waiting,
+    Supervision, background, exit_code, incarnation, memory, owner_only, side_memory,
+    without_waiting,
 };
 
 /// Whether the system has memory for another build beside running ones.

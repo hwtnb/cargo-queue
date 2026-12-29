@@ -77,9 +77,13 @@ impl Fixture {
 
     /// cargo-queue running this executable in `role`.
     pub fn child(&self, role: &str, args: &[&str]) -> Command {
+        self.child_with_options(&[], role, args)
+    }
+
+    pub fn child_with_options(&self, options: &[&str], role: &str, args: &[&str]) -> Command {
         let exe = child_exe();
-        let mut command = self.cargo_queue(&[&["--", exe.as_str()][..], args].concat());
-        command.env(ROLE, role);
+        let mut command = self.cargo_queue(options);
+        command.arg("--").arg(exe).args(args).env(ROLE, role);
         command
     }
 
@@ -90,7 +94,11 @@ impl Fixture {
     /// Starts a run whose command holds the lock until `Run::release`, and
     /// returns once that command runs.
     pub fn hold(&self, args: &[&str]) -> (Run, Held) {
-        let mut run = self.start_child("hold", args);
+        self.hold_with_options(&[], args)
+    }
+
+    pub fn hold_with_options(&self, options: &[&str], args: &[&str]) -> (Run, Held) {
+        let mut run = Run::start(self.child_with_options(options, "hold", args));
         let pid = run.stdout_line().parse().expect("the command's pid");
         let cwd = run.stdout_line();
         (run, Held { pid, cwd })

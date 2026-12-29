@@ -17,9 +17,9 @@ Queue heavy builds across projects that share a queue directory.
 By default, each user has one slot.
 
 Usage:
-  cargo queue [--background] <cargo arguments...>
-  cargo-queue [--background] -- <command...>
-  cargo-queue --setup [<slots>] | --status | --log | --help | --version
+  cargo queue [--background] [--side] <cargo arguments...>
+  cargo-queue [--background] [--side] -- <command...>
+  cargo-queue --setup [<slots>] [--side] | --status | --log | --help | --version
 
 Waits for a lock in ~/.cache/cargo-queue, then runs the command and releases
 the lock when it exits. To share a custom queue across projects, set
@@ -42,12 +42,12 @@ time of the check. The lock is released only after the command exits. A command
 stopped with Ctrl-Z keeps the lock until it is resumed or ends. On Windows,
 Ctrl-C and Ctrl-Break reach the command through the console.
 
-`cargo-queue --setup <slots>` sets how many runs may go at once in the same
-queue directory, and runs nothing. Without a number it sets one slot, the
-same as before any setup. It changes nothing while a slot it would remove
-is in use. A run needs a free slot. To start beside others, it also needs
-memory to spare and every running command to have recorded a start about
-30 seconds ago or earlier. No run starts beside one that left no note.
+`cargo-queue --setup [<slots>] [--side]` creates numbered slots (one by
+default) and runs nothing. With --side it also sets up one side slot.
+Without --side it removes that slot. If any slot to remove is in use,
+nothing changes. To take a numbered slot beside other numbered runs, each
+of them must have recorded a start about 30 seconds ago or earlier and
+memory must be to spare. Runs without --side ignore the side slot.
 
 Runs that have to wait leave numbered tickets in wait/ and take turns in
 ticket order. If the first waiter leaves a usable slot idle, a later run
@@ -55,10 +55,20 @@ may take it after about two seconds per waiter ahead of it. A run that
 cannot write a ticket yields to waiters already in the queue when it first
 has to wait, but has no place of its own.
 
+--side lets a run use the side slot and can come before or after --background.
+With no numbered runs, it takes the free side slot in ticket order. Beside
+numbered runs, it may take the free side slot ahead of earlier tickets once
+the same start delay and a memory check allow it. On macOS at least 40% of
+the pages counted by Mach as free, active, inactive or in the compressor
+must be outside the compressor. Other systems use the numbered slots'
+memory check. If the side slot is absent, busy or unavailable, the run
+queues for a numbered slot as usual and keeps checking the side slot.
+
 `cargo-queue --status` prints who holds each slot and for how long, how many
 runs have tickets and who is first when any are waiting, what the memory
 check says, and whether a run started now would start or wait. It changes
-nothing and reserves nothing.
+nothing and reserves nothing. With a side slot it also shows what a new
+run with --side would do, unless nested inside a queued command.
 
 `cargo-queue --log` creates runs.log in the queue directory, unless it is
 there already, and runs nothing. While that file exists, each run that takes
@@ -68,8 +78,9 @@ A nested call adds none. Delete the file to stop.
 
 The lock files are only read, so a sandbox that denies writes to them (such as
 Codex's workspace-write mode) still queues, but the files must exist already:
-run `cargo-queue --setup` outside the sandbox after installing.
-Waiters print the holders recorded in N.holder beside each N.lock, or \"another
+run `cargo-queue --setup` outside the sandbox after installing, adding
+--side to enable or keep the side slot.
+Waiters print the holders recorded in N.holder or side.holder, or \"another
 build\" when a holder could not record itself, and print them again every
 minute. When yielding a usable slot, they name the earlier waiter instead.
 
@@ -86,7 +97,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
         Ok(Invocation::Version) => {
             print_stdout(format_args!("cargo-queue {}\n", env!("CARGO_PKG_VERSION")))
         }
-        Ok(Invocation::Setup(slots)) => set_up(slots),
+        Ok(Invocation::Setup { slots, side }) => set_up(slots, side),
         Ok(Invocation::Status) => status(),
         Ok(Invocation::Log) => start_log(),
         Ok(Invocation::Run(request)) => queue_and_run(request),
@@ -132,12 +143,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     })
 }
 
-fn set_up(slots: NonZeroU32) -> Result<i32, Failure> {
+fn set_up(slots: NonZeroU32, side: bool) -> Result<i32, Failure> {
     let queue = Queue::from_env()?;
-    queue.set_up(slots)?;
+    queue.set_up(slots, side)?;
     let noun = if slots.get() == 1 { "slot" } else { "slots" };
+    let extra = if side { " and a side slot" } else { "" };
     let _ = print_stdout(format_args!(
-        "cargo-queue: {} has {slots} {noun}\n",
+        "cargo-queue: {} has {slots} {noun}{extra}\n",
         queue.dir().display()
     ));
     Ok(0)
@@ -176,13 +188,14 @@ fn queue_and_run(request: Request) -> Result<i32, Failure> {
     );
     let described = child::describe(&request);
     let note = format!("pid {} in {directory}: {described}", process::id());
+    let side = request.side;
     let command = child::command(request)?;
     // A nested call already holds the lock through its ancestor; waiting for
     // it would wait forever.
     let turn = if inside_a_queued_command() {
         None
     } else {
-        Some(Queue::from_env()?.wait_for_turn(&note)?)
+        Some(Queue::from_env()?.wait_for_turn(&note, side)?)
     };
     let outcome = child::run(command);
     if let Some(turn) = &turn {

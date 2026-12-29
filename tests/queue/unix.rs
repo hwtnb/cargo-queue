@@ -39,6 +39,7 @@ pub fn trials() -> Vec<Trial> {
         an_unreadable_ticket_is_left_in_place,
         a_named_pipe_in_place_of_a_ticket_holds_no_run_up,
         an_unreadable_wait_directory_does_not_disable_slot_locks,
+        a_side_run_can_use_a_read_only_queue,
         a_missing_lock_file_in_a_read_only_directory_is_explained,
         a_new_log_is_for_its_owner_alone,
         a_named_pipe_in_place_of_the_log_holds_no_run_up,
@@ -760,6 +761,32 @@ fn an_unreadable_wait_directory_does_not_disable_slot_locks() {
     assert!(holder.finish().status.success());
     assert!(waiter.finish().status.success());
     assert_eq!(fixture.read("log"), "holder\nwaiter\n");
+}
+
+fn a_side_run_can_use_a_read_only_queue() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .start(&["--setup", "--side"])
+            .finish()
+            .status
+            .success()
+    );
+    let _sealed = Sealed::new(fixture.queue());
+    let (side, _) = fixture.hold_with_options(&["--side"], &[]);
+    assert!(!fixture.path("queue/side.holder").exists());
+    let status = fixture.start(&["--status"]).finish();
+    assert!(status.status.success());
+    assert_eq!(status.stdout[1], "slot 1: free");
+    assert_eq!(
+        status.stdout[2],
+        "side slot: in use by a run that left no note"
+    );
+    assert_eq!(status.stdout[4], "a new run with --side would start");
+    assert_eq!(status.stdout[5], "a new run would start");
+    let (main, _) = fixture.hold(&[]);
+    assert!(main.finish().status.success());
+    assert!(side.finish().status.success());
 }
 
 fn a_missing_lock_file_in_a_read_only_directory_is_explained() {

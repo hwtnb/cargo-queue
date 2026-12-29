@@ -11,10 +11,11 @@ Agents on the machine call this tool from their own instructions, so these
 are interfaces. Change them only with agreement on concrete before/after
 examples, and update README with them.
 
-- Invocation: `cargo queue [--background] <cargo arguments...>` and
-  `cargo-queue [--background] -- <command...>`, and
-  `cargo-queue --setup [<slots>]` to set how many runs may go at once, one
-  without a number, `cargo-queue --status` to print the queue's state, and
+- Invocation: `cargo queue [--background] [--side] <cargo arguments...>` and
+  `cargo-queue [--background] [--side] -- <command...>`, and
+  `cargo-queue --setup [<slots>] [--side]` to set how many numbered runs may
+  go at once (one without a number) and whether a side slot exists,
+  `cargo-queue --status` to print the queue's state, and
   `cargo-queue --log` to start the record of runs.
   Only leading options belong
   to cargo-queue; everything from the first other argument on reaches Cargo
@@ -27,12 +28,15 @@ examples, and update README with them.
   variables when a protected binary such as `/usr/bin/env` or `/bin/sh`
   starts; never start the command through one, or a directly invoked `$CARGO`
   loses rustup's library path.
-- Files: the queue directory holds `N.lock` per slot, `gate.lock`, and
+- Files: the queue directory holds `N.lock` per numbered slot, optional
+  `side.lock` for the side slot, `gate.lock`, and
   `wait/N.wait` tickets for waiting runs. The slots that exist are the runs
-  that may go at once; only `--setup` removes them, and a run creates slot 1
-  when there is none. `--setup` also creates `wait/`; a waiting run creates
+  that may go at once; only `--setup` creates or removes `side.lock` and
+  removes numbered slots, and a run creates slot 1 when there is none.
+  `--setup` also creates `wait/`; a waiting run creates
   it on demand if it can. Lock files are only opened and locked, never
-  written. The holder note lives in `N.holder` and has two lines:
+  written. The holder note lives in `N.holder` (or `side.holder`) and has two
+  lines:
   `<PID> <incarnation> <start in Unix seconds>`, then
   `pid <PID> in <cwd>: <command>`, which waiting runs print. Each ticket
   `wait/N.wait` uses the same two-line format (recording when the run joined,
@@ -50,8 +54,10 @@ examples, and update README with them.
 - Messages: the "waiting for" (including `(it joined the queue earlier)`
   when yielding a free slot), "still waiting after" and "started after"
   lines on stderr and the lines of `--status` on stdout (including
-  `waiting:` when waiters exist or `wait/` cannot be read, and `a new run
-  would wait for an earlier run` / `for N earlier runs`), as README shows
+  `side slot:` and `a new run with --side ...` above the final plain-run line
+  when a side slot exists and not nested, `waiting:` when waiters exist or
+  `wait/` cannot be read, and `a new run would wait for an earlier run` /
+  `for N earlier runs`), as README shows
   them. `--status` judges a new run with the code a real run uses and never
   registers or cleans tickets; keep it so.
 - Signals: on Unix, `SIGTERM` and `SIGHUP` are forwarded to the command, and
@@ -78,7 +84,8 @@ examples, and update README with them.
 - `src/platform.rs` re-exports the names that `src/platform/unix.rs` and
   `src/platform/windows.rs` both define: signal or console handling,
   forwarding, the Windows job object, `--background`, exit status, which
-  process has a pid and whether memory is to spare. Keep `cfg` out of the
+  process has a pid and whether memory is to spare (for numbered slots and
+  for the side slot). Keep `cfg` out of the
   shared modules; extend that common surface instead.
 - Every new crate needs a stated reason. Write dependency versions as
   `major.minor` (for example `"1.54"`); `Cargo.lock` is tracked. The package

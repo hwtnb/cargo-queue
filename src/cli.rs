@@ -1,5 +1,5 @@
-//! The command line: `[queue] [--background] (-- <command...> | <cargo arguments...>)`,
-//! or one of `--setup [slots]`, `--status`, `--log`, `--help` and `--version`.
+//! The command line: `[queue] [--background] [--side] (-- <command...> | <cargo arguments...>)`,
+//! or one of `--setup [slots] [--side]`, `--status`, `--log`, `--help` and `--version`.
 //!
 //! Only the leading options belong to cargo-queue. Everything from the first
 //! other argument on goes to Cargo unchanged, so `cargo queue test --help`
@@ -15,7 +15,10 @@ pub enum Invocation {
     Help,
     Version,
     /// Give the queue this many slots without running anything.
-    Setup(NonZeroU32),
+    Setup {
+        slots: NonZeroU32,
+        side: bool,
+    },
     /// Show the queue as a new run would find it.
     Status,
     /// Start the record of runs without running anything.
@@ -27,6 +30,7 @@ pub enum Invocation {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
     pub priority: Priority,
+    pub side: bool,
     pub program: Program,
     pub args: Vec<OsString>,
 }
@@ -67,10 +71,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
     // `cargo queue ...` makes Cargo run `cargo-queue queue ...`.
     args.next_if(|arg| arg == "queue");
     let mut priority = Priority::Normal;
+    let mut side = false;
     while let Some(arg) = args.next() {
         let (program, args) = match arg.to_str() {
             Some("--background") => {
                 priority = Priority::Background;
+                continue;
+            }
+            Some("--side") => {
+                side = true;
                 continue;
             }
             Some("-h" | "--help") => return Ok(Invocation::Help),
@@ -78,14 +87,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             Some(option @ ("--status" | "--setup" | "--log")) => {
                 let invocation = match option {
                     "--setup" => {
-                        let slots = match args.next() {
+                        let slots = match args.next_if(|arg| arg != "--side") {
                             None => NonZeroU32::MIN,
                             Some(slots) => slots
                                 .to_str()
                                 .and_then(|slots| slots.parse().ok())
                                 .ok_or(UsageError::Slots(slots))?,
                         };
-                        Invocation::Setup(slots)
+                        if args.next_if(|arg| arg == "--side").is_some() {
+                            side = true;
+                        }
+                        Invocation::Setup { slots, side }
                     }
                     "--status" => Invocation::Status,
                     _ => Invocation::Log,
@@ -109,6 +121,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         };
         return Ok(Invocation::Run(Request {
             priority,
+            side,
             program,
             args,
         }));
@@ -128,6 +141,7 @@ mod tests {
         let args = args.iter().map(OsString::from).collect();
         Ok(Invocation::Run(Request {
             priority,
+            side: false,
             program,
             args,
         }))
@@ -144,6 +158,8 @@ mod tests {
             &["queue"],
             &["--background"],
             &["queue", "--background"],
+            &["--side"],
+            &["queue", "--background", "--side", "--"],
             &["--"],
         ] {
             assert_eq!(parse_strs(args), Err(UsageError::NoCommand), "{args:?}");
@@ -176,7 +192,12 @@ mod tests {
     #[test]
     fn leading_options_belong_to_cargo_queue() {
         use Invocation::{Help, Log, Status, Version};
-        let setup = |slots| Ok(Invocation::Setup(NonZeroU32::new(slots).expect("a slot")));
+        let setup = |slots, side| {
+            Ok(Invocation::Setup {
+                slots: NonZeroU32::new(slots).expect("a slot"),
+                side,
+            })
+        };
         use Priority::{Background, Normal};
         let cases: &[(&[&str], Result<Invocation, UsageError>)] = &[
             (&["-h"], Ok(Help)),
@@ -198,8 +219,12 @@ mod tests {
                     argument: "test".into(),
                 }),
             ),
-            (&["--setup"], setup(1)),
-            (&["queue", "--setup", "3"], setup(3)),
+            (&["--setup"], setup(1, false)),
+            (&["queue", "--setup", "3"], setup(3, false)),
+            (&["--setup", "--side"], setup(1, true)),
+            (&["--setup", "2", "--side"], setup(2, true)),
+            (&["--side", "--setup"], setup(1, true)),
+            (&["--side", "--setup", "2"], setup(2, true)),
             (&["--setup", "0"], Err(UsageError::Slots("0".into()))),
             (&["--setup", "many"], Err(UsageError::Slots("many".into()))),
             (
@@ -235,6 +260,27 @@ mod tests {
     }
 
     #[test]
+    fn side_and_background_can_come_in_either_order() {
+        for options in [["--side", "--background"], ["--background", "--side"]] {
+            let [a, b] = options;
+            for (args, program) in [
+                (&["queue", a, b, "test"][..], Program::Cargo),
+                (&[a, b, "--", "runner", "test"], named("runner")),
+            ] {
+                assert_eq!(
+                    parse_strs(args),
+                    Ok(Invocation::Run(Request {
+                        priority: Priority::Background,
+                        side: true,
+                        program,
+                        args: vec!["test".into()],
+                    }))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn everything_after_the_first_other_argument_passes_through() {
         use Priority::Normal;
         let cases: &[(&[&str], Result<Invocation, UsageError>)] = &[
@@ -249,6 +295,14 @@ mod tests {
             (
                 &["test", "--background"],
                 run(Normal, Program::Cargo, &["test", "--background"]),
+            ),
+            (
+                &["test", "--side"],
+                run(Normal, Program::Cargo, &["test", "--side"]),
+            ),
+            (
+                &["--", "cmd", "--side"],
+                run(Normal, named("cmd"), &["--side"]),
             ),
             (
                 &["--offline", "build"],
