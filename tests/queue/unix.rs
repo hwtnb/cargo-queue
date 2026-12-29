@@ -6,10 +6,10 @@ use std::fs::{self, File, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
 use std::thread;
@@ -34,6 +34,11 @@ pub fn trials() -> Vec<Trial> {
         ctrl_c_during_startup_never_leaves_the_command_running,
         a_signal_during_startup_never_leaves_the_command_running,
         a_stopped_command_keeps_the_lock,
+        a_stopped_waiter_keeps_its_ticket_but_cannot_block_the_queue,
+        a_run_without_a_ticket_yields_to_visible_waiters,
+        an_unreadable_ticket_is_left_in_place,
+        a_named_pipe_in_place_of_a_ticket_holds_no_run_up,
+        an_unreadable_wait_directory_does_not_disable_slot_locks,
         a_missing_lock_file_in_a_read_only_directory_is_explained,
         a_new_log_is_for_its_owner_alone,
         a_named_pipe_in_place_of_the_log_holds_no_run_up,
@@ -80,12 +85,16 @@ fn a_new_log_is_for_its_owner_alone() {
     assert_eq!(fixture.read("queue/runs.log").lines().count(), 1);
 }
 
+fn make_pipe(path: &Path) {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path without NUL");
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
 fn a_named_pipe_in_place_of_the_log_holds_no_run_up() {
     let fixture = Fixture::new();
     let log = fixture.path("queue/runs.log");
-    let path = std::ffi::CString::new(log.as_os_str().as_bytes()).expect("a path without NUL");
-    // SAFETY: `path` is a NUL-terminated string that outlives the call.
-    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    make_pipe(&log);
 
     // Opening the pipe for writing would wait for a reader that never comes.
     let run = fixture
@@ -640,6 +649,117 @@ fn a_stopped_command_keeps_the_lock() {
     send_signal(held.pid, "CONT");
     assert!(holder.finish().status.success());
     assert!(waiter.finish().status.success());
+}
+
+fn a_stopped_waiter_keeps_its_ticket_but_cannot_block_the_queue() {
+    check_stopped_waiter(false);
+}
+
+fn a_run_without_a_ticket_yields_to_visible_waiters() {
+    check_stopped_waiter(true);
+}
+
+fn check_stopped_waiter(read_only: bool) {
+    let fixture = Fixture::new();
+    let (holder, held) = fixture.hold(&[]);
+    let head = waiting_command(&fixture);
+    // Stop between polls. A stopped gate holder would prevent all checks.
+    let gate = hold_gate(&fixture);
+    let resume = ResumeOnDrop(head.pid());
+    send_signal(head.pid(), "STOP");
+    assert!(wait_until(Instant::now() + TIMEOUT, || run_has_event(
+        head.pid(),
+        libc::WSTOPPED
+    )));
+    drop(gate);
+    assert!(holder.finish().status.success());
+
+    let ticket = fixture.path("queue/wait/1.wait");
+    let note = fs::read(&ticket).unwrap();
+    let sealed = read_only.then(|| Sealed::new(fixture.path("queue/wait")));
+    let status = fixture.start(&["--status"]).finish();
+    assert!(status.status.success());
+    assert_eq!(status.stdout[1], "slot 1: free");
+    assert_eq!(status.stdout[4], "a new run would wait for an earlier run");
+    let start = Instant::now();
+    let mut next = fixture.start_child("append", &["log", "next"]);
+    assert_eq!(
+        next.stderr_line(),
+        format!(
+            "cargo-queue: waiting for pid {} in {}: {} log waiter (it joined the queue earlier)",
+            head.pid(),
+            held.cwd,
+            child_exe()
+        )
+    );
+    let second = fixture.path("queue/wait/2.wait");
+    assert_eq!(second.is_file(), !read_only);
+    assert!(next.finish().status.success());
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(fs::read(&ticket).unwrap(), note);
+    assert!(!second.exists());
+    drop(sealed);
+    drop(resume);
+    assert!(head.finish().status.success());
+    assert!(!ticket.exists());
+    assert_eq!(fixture.read("log"), "next\nwaiter\n");
+}
+
+fn an_unreadable_ticket_is_left_in_place() {
+    let fixture = Fixture::new();
+    let (holder, _) = fixture.hold(&[]);
+    let first = waiting_command(&fixture);
+    let ticket = fixture.path("queue/wait/1.wait");
+    let note = fs::read(&ticket).unwrap();
+    let mode = fs::metadata(&ticket).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600);
+    fs::set_permissions(&ticket, Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        fs::read(&ticket).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let mut next = fixture.start_child("append", &["log", "next"]);
+    assert!(next.stderr_line().starts_with("cargo-queue: waiting for "));
+    assert!(wait_until(Instant::now() + TIMEOUT, || fixture
+        .path("queue/wait/2.wait")
+        .exists()));
+    fs::set_permissions(&ticket, mode).expect("the unreadable ticket must survive");
+    assert_eq!(fs::read(ticket).unwrap(), note);
+    assert!(holder.finish().status.success());
+    assert!(first.finish().status.success());
+    assert!(next.finish().status.success());
+    assert_eq!(fixture.read("log"), "waiter\nnext\n");
+}
+
+fn a_named_pipe_in_place_of_a_ticket_holds_no_run_up() {
+    let fixture = Fixture::new();
+    assert!(fixture.start(&["--setup"]).finish().status.success());
+    let pipe = fixture.path("queue/wait/1.wait");
+    make_pipe(&pipe);
+    let status = fixture.start(&["--status"]).finish();
+    assert!(status.status.success());
+    assert_eq!(status.stdout[3], "a new run would start");
+    let run = fixture.start_child("exit", &["3"]).finish();
+    assert_eq!(run.status.code(), Some(3));
+    assert!(fs::metadata(pipe).unwrap().file_type().is_fifo());
+}
+
+fn an_unreadable_wait_directory_does_not_disable_slot_locks() {
+    let fixture = Fixture::new();
+    assert!(fixture.start(&["--setup"]).finish().status.success());
+    let dir = fixture.path("queue/wait");
+    let _sealed = Sealed::new(dir.clone());
+    fs::set_permissions(&dir, Permissions::from_mode(0o000)).expect("deny directory access");
+    assert!(fs::read_dir(dir).is_err());
+    let (holder, _) = fixture.hold(&["log", "holder"]);
+    let status = fixture.start(&["--status"]).finish();
+    assert!(status.status.success());
+    assert_eq!(status.stdout[2], "waiting: unavailable");
+    assert_eq!(status.stdout[4], "a new run would wait for a free slot");
+    let waiter = waiting_command(&fixture);
+    assert!(holder.finish().status.success());
+    assert!(waiter.finish().status.success());
+    assert_eq!(fixture.read("log"), "holder\nwaiter\n");
 }
 
 fn a_missing_lock_file_in_a_read_only_directory_is_explained() {

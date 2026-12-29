@@ -256,8 +256,8 @@ pub fn incarnation(pid: u32) -> Option<String> {
 
 /// Other systems are only asked whether the pid exists, so every process
 /// with it counts as the same one, even one that has exited and is not yet
-/// reaped. That decides only what waiting runs print, as memory is never
-/// spare here.
+/// reaped. That affects which tickets count and what waiting runs print.
+/// Memory is never spare here.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn incarnation(pid: u32) -> Option<String> {
     // Zero would address this process group, not a process.

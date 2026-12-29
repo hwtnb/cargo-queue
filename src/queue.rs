@@ -13,6 +13,8 @@
 //!   systems that cannot distinguish incarnations. It is a separate file
 //!   because Windows locks are mandatory: while one process holds a lock,
 //!   no other process can read the locked file;
+//! - `wait/N.wait`, a waiting run's note, numbered in the order runs
+//!   first had to wait. The note records when the run joined the queue;
 //! - `gate.lock`, held while one run decides whether it may start or
 //!   `--setup` changes the slots, so no two of them act at once. A run lists
 //!   and opens the slots anew each time it holds the gate, so it never acts
@@ -21,7 +23,8 @@
 //!   adds a line to it when its command has ended; no run creates or
 //!   shortens it.
 //!
-//! A run starts at once when no other run is running. Beside other runs, it
+//! A run yields to earlier waiters while they have a chance to start.
+//! When its turn comes it may start alone. Beside other runs, it
 //! needs a free slot, every running run to have recorded a start `ramp_up`
 //! ago or more, and memory to spare.
 //! A run that could not write its note, as in a sandbox, records no start,
@@ -39,6 +42,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::platform::{self, Memory};
 
+mod tickets;
+use tickets::{Ticket, Tickets};
+
 /// How often the queue is checked, and how long to wait between checks.
 struct Timing {
     /// Between checks of a waiting run.
@@ -48,6 +54,8 @@ struct Timing {
     /// How long after a start no other run starts beside it, while the
     /// memory the new run needs is still growing.
     ramp_up: Duration,
+    /// How long to leave an eligible slot free per earlier waiter.
+    grace: Duration,
 }
 
 impl Timing {
@@ -55,11 +63,12 @@ impl Timing {
         poll: Duration::from_millis(250),
         report: Duration::from_secs(60),
         ramp_up: Duration::from_secs(30),
+        grace: Duration::from_secs(2),
     };
 }
 
 /// How long a run tries for `gate.lock` before it counts as busy. Deciding
-/// takes far less, so only a stopped holder keeps it longer.
+/// usually takes far less, but several waiters may take turns at the gate.
 const GATE_PATIENCE: Duration = Duration::from_millis(20);
 
 #[derive(Clone)]
@@ -137,6 +146,11 @@ impl Queue {
     }
 
     fn replace_slots(&self, surplus: &[u32], slots: u32) -> io::Result<()> {
+        let wait = self.dir.join("wait");
+        fs::create_dir_all(&wait).map_err(|error| {
+            let message = format!("cannot create {} ({error})", wait.display());
+            io::Error::new(error.kind(), message)
+        })?;
         for &number in surplus {
             for path in [self.lock_path(number), self.holder_path(number)] {
                 match fs::remove_file(&path) {
@@ -215,8 +229,9 @@ impl Queue {
         let mut blocked = None;
         let mut next_report = None;
         let queued = SystemTime::now();
+        let mut ticket = Ticket::new(self);
         let turn = loop {
-            match self.try_start(name, timing.ramp_up, &mut memory)? {
+            match self.try_start(name, timing, &mut memory, &mut ticket)? {
                 Attempt::Started(slot) => {
                     break Turn {
                         _slot: slot,
@@ -257,10 +272,17 @@ impl Queue {
     fn try_start(
         &self,
         name: &str,
-        ramp_up: Duration,
+        timing: &Timing,
         memory: &mut impl FnMut() -> Memory,
+        ticket: &mut Ticket<'_>,
     ) -> io::Result<Attempt> {
         let Some(_gate) = self.enter_gate()? else {
+            // Skip one poll without losing the time already given to the
+            // same head. A crowded gate could otherwise keep it first forever.
+            if let Some((_, since)) = &mut ticket.stalled_head {
+                let now = Instant::now();
+                *since = since.checked_add(timing.poll).unwrap_or(now).min(now);
+            }
             return Ok(Attempt::Busy);
         };
         let mut numbers = self.slot_numbers()?;
@@ -269,18 +291,28 @@ impl Queue {
             self.create_slot(1)?;
             numbers.insert(1);
         }
-        let Judgment { running, free } = self.judge(&numbers, ramp_up, memory)?;
+        let Judgment {
+            running,
+            free,
+            tickets,
+        } = self.judge(&numbers, timing, memory, Some(ticket))?;
         Ok(match free {
             // Written before the gate opens, so the next run to decide sees
             // when this one started.
-            Ok((number, lock)) => Attempt::Started(Slot {
-                holder: write_holder(&self.holder_path(number), name),
-                _lock: lock,
-            }),
-            Err(reason) => Attempt::Blocked(Blocked {
-                slots: running,
-                reason,
-            }),
+            Ok((number, lock)) => {
+                ticket.leave();
+                Attempt::Started(Slot {
+                    holder: write_holder(&self.holder_path(number), name),
+                    _lock: lock,
+                })
+            }
+            Err(reason) => {
+                ticket.join(tickets, name);
+                Attempt::Blocked(Blocked {
+                    slots: running,
+                    reason,
+                })
+            }
         })
     }
 
@@ -289,8 +321,9 @@ impl Queue {
     fn judge(
         &self,
         numbers: &BTreeSet<u32>,
-        ramp_up: Duration,
+        timing: &Timing,
         memory: &mut impl FnMut() -> Memory,
+        mut ticket: Option<&mut Ticket<'_>>,
     ) -> io::Result<Judgment> {
         let mut free = None;
         let mut running = Vec::new();
@@ -317,7 +350,8 @@ impl Queue {
                 None => Some(Reason::Unrecorded),
                 // A start time ahead of the clock counts as just now.
                 Some(latest)
-                    if SystemTime::now().duration_since(latest).unwrap_or_default() < ramp_up =>
+                    if SystemTime::now().duration_since(latest).unwrap_or_default()
+                        < timing.ramp_up =>
                 {
                     Some(Reason::Starting)
                 }
@@ -328,12 +362,27 @@ impl Queue {
                 },
             }
         };
+        // Only time when the slot could actually be taken counts towards
+        // the grace period. Check all the conditions again on every poll.
+        let tickets = Tickets::read(self, ticket.as_deref_mut());
+        let reason = if reason.is_some() {
+            if let Some(ticket) = ticket {
+                ticket.stalled_head = None;
+            }
+            reason
+        } else {
+            tickets.earlier(ticket, timing.grace)
+        };
         let free = match (reason, free) {
             (None, Some(free)) => Ok(free),
             (Some(reason), _) => Err(reason),
             (None, None) => unreachable!("a queue without a free slot is full"),
         };
-        Ok(Judgment { running, free })
+        Ok(Judgment {
+            running,
+            free,
+            tickets,
+        })
     }
 
     /// The queue as a new run would find it, for `--status`. Creates
@@ -361,6 +410,12 @@ impl Queue {
                 Inspection::Busy => "cannot be judged now: another run holds gate.lock".to_owned(),
                 Inspection::Judged(None) => "would start".to_owned(),
                 Inspection::Judged(Some(Reason::Full)) => "would wait for a free slot".to_owned(),
+                Inspection::Judged(Some(Reason::Earlier { count: 1, .. })) => {
+                    "would wait for an earlier run".to_owned()
+                }
+                Inspection::Judged(Some(Reason::Earlier { count, .. })) => {
+                    format!("would wait for {count} earlier runs")
+                }
                 Inspection::Judged(Some(reason)) => format!("would wait{}", reason.suffix()),
             };
             format!("a new run {verdict}")
@@ -392,7 +447,15 @@ impl Queue {
         if numbers.is_empty() {
             return Ok(Inspection::NotSetUp);
         }
-        let Judgment { running, free } = self.judge(&numbers, ramp_up, &mut || memory)?;
+        let timing = Timing {
+            ramp_up,
+            ..Timing::REAL
+        };
+        let Judgment {
+            running,
+            free,
+            tickets,
+        } = self.judge(&numbers, &timing, &mut || memory, None)?;
         for number in numbers {
             let state = if !running.contains(&number) {
                 "free".to_owned()
@@ -406,6 +469,7 @@ impl Queue {
             };
             lines.push(format!("slot {number}: {state}"));
         }
+        lines.extend(tickets.line(SystemTime::now()));
         Ok(Inspection::Judged(free.err()))
     }
 
@@ -423,6 +487,11 @@ impl Queue {
     /// Whom a run waits for and why, for its messages. Without a decision
     /// yet, the runs whose notes count stand in.
     fn describe(&self, blocked: Option<&Blocked>) -> io::Result<String> {
+        if let Some(blocked) = blocked
+            && let Reason::Earlier { name, .. } = &blocked.reason
+        {
+            return Ok(format!("{name}{}", blocked.reason.suffix()));
+        }
         let holders: Vec<String> = match blocked {
             Some(blocked) => blocked
                 .slots
@@ -611,6 +680,7 @@ impl Note {
 struct Judgment {
     running: Vec<u32>,
     free: Result<(u32, File), Reason>,
+    tickets: Tickets,
 }
 
 /// How far `--status` could look.
@@ -637,6 +707,8 @@ struct Blocked {
 }
 
 enum Reason {
+    /// A slot could be taken now, but another run has waited longer.
+    Earlier { name: String, count: usize },
     /// Every slot this run may take is in use.
     Full,
     /// Another run did not record when it started, so it may have only
@@ -653,6 +725,7 @@ enum Reason {
 impl Reason {
     fn suffix(&self) -> &'static str {
         match self {
+            Self::Earlier { .. } => " (it joined the queue earlier)",
             Self::Full => "",
             Self::Unrecorded => " (another run did not record when it started)",
             Self::Starting => " (another run is still starting)",
@@ -806,6 +879,7 @@ mod tests {
             poll: Duration::from_millis(1),
             report: Duration::from_millis(10),
             ramp_up,
+            ..Timing::REAL
         }
     }
 
@@ -914,6 +988,361 @@ mod tests {
         }
     }
 
+    /// One poll without sleeping, so tests can choose which waiter goes next.
+    fn poll(queue: &Queue, command: &str, ticket: &mut Ticket<'_>) -> Attempt {
+        queue
+            .try_start(command, &Timing::REAL, &mut || Memory::Unknown, ticket)
+            .expect("check the queue")
+    }
+
+    #[test]
+    fn a_run_cannot_take_the_slot_back_ahead_of_a_waiter() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 1);
+        let first = start(&queue, "first");
+        let mut second = Ticket::new(&queue);
+        let mut again = Ticket::new(&queue);
+        assert!(matches!(
+            poll(&queue, &name("second"), &mut second),
+            Attempt::Blocked(Blocked {
+                reason: Reason::Full,
+                ..
+            })
+        ));
+        let wait = queue.dir.join("wait");
+        let head = wait.join("1.wait");
+        let next = wait.join("2.wait");
+        let note = fs::read_to_string(&head).expect("the first ticket");
+        drop(first);
+        let status = || queue.status(false).expect("a report");
+        assert!(status().ends_with("a new run would wait for an earlier run"));
+        for _ in 0..2 {
+            let Attempt::Blocked(blocked) = poll(&queue, &name("first"), &mut again) else {
+                panic!("the earlier waiter must go first");
+            };
+            assert_eq!(
+                queue.describe(Some(&blocked)).unwrap(),
+                format!("{} (it joined the queue earlier)", name("second"))
+            );
+            assert_eq!(fs::read_to_string(&head).unwrap(), note);
+            assert!(next.exists());
+            assert!(!wait.join("3.wait").exists());
+        }
+        assert!(status().ends_with("a new run would wait for 2 earlier runs"));
+        let Attempt::Started(slot) = poll(&queue, &name("second"), &mut second) else {
+            panic!("the first waiter must be able to start");
+        };
+        assert!(!head.exists());
+        assert!(next.exists());
+        drop(slot);
+        assert!(matches!(
+            poll(&queue, &name("first"), &mut again),
+            Attempt::Started(_)
+        ));
+        assert!(!next.exists());
+    }
+
+    #[test]
+    fn an_unticketed_run_yields_only_to_the_waiters_it_found() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 1);
+        let holder = start(&queue, "holder");
+        let wait = queue.dir.join("wait");
+        // Exhaust the sequence numbers to prevent registration on every OS.
+        let full = wait.join(format!("{}.wait", u64::MAX));
+        fs::create_dir(&full).unwrap();
+        let mut empty = Ticket::new(&queue);
+        assert!(matches!(
+            poll(&queue, "empty", &mut empty),
+            Attempt::Blocked(_)
+        ));
+
+        let first = wait.join("1.wait");
+        fs::write(&first, Note::write("first").unwrap()).unwrap();
+        let mut run = Ticket::new(&queue);
+        let mut stalled = Ticket::new(&queue);
+        for ticket in [&mut run, &mut stalled] {
+            assert!(matches!(poll(&queue, "run", ticket), Attempt::Blocked(_)));
+        }
+        drop(holder);
+        assert!(matches!(
+            poll(&queue, "empty", &mut empty),
+            Attempt::Started(_)
+        ));
+
+        let later = wait.join("2.wait");
+        fs::write(&later, Note::write("later").unwrap()).unwrap();
+        for ticket in [&mut run, &mut stalled] {
+            let Attempt::Blocked(blocked) = poll(&queue, "run", ticket) else {
+                panic!("the original waiter still has priority");
+            };
+            assert_eq!(
+                queue.describe(Some(&blocked)).unwrap(),
+                "first (it joined the queue earlier)"
+            );
+        }
+        // The later ticket cannot add to the grace period.
+        stalled.stalled_head = Some((1, Instant::now() - Timing::REAL.grace));
+        assert!(matches!(
+            poll(&queue, "run", &mut stalled),
+            Attempt::Started(_)
+        ));
+
+        // Even the same number belongs to a different waiter after reuse.
+        fs::remove_file(&first).unwrap();
+        fs::remove_file(later).unwrap();
+        fs::remove_dir(full).unwrap();
+        fs::write(&first, Note::write("replacement").unwrap()).unwrap();
+        assert!(matches!(poll(&queue, "run", &mut run), Attempt::Started(_)));
+        assert!(first.exists());
+    }
+
+    #[test]
+    fn followers_of_a_stopped_head_get_successive_turns() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 1);
+        let head = queue.dir.join("wait/1.wait");
+        fs::write(&head, Note::write("head").unwrap()).unwrap();
+        let mut second = Ticket::new(&queue);
+        let mut third = Ticket::new(&queue);
+        assert!(matches!(
+            poll(&queue, "second", &mut second),
+            Attempt::Blocked(_)
+        ));
+        assert!(matches!(
+            poll(&queue, "third", &mut third),
+            Attempt::Blocked(_)
+        ));
+
+        assert_eq!(Timing::REAL.grace, Duration::from_secs(2));
+        let stalled = Some((1, Instant::now() - Timing::REAL.grace));
+        second.stalled_head = stalled;
+        third.stalled_head = stalled;
+        // Poll out of order right after the first grace period.
+        assert!(matches!(
+            poll(&queue, "third", &mut third),
+            Attempt::Blocked(_)
+        ));
+        let Attempt::Started(slot) = poll(&queue, "second", &mut second) else {
+            panic!("the second waiter should start after one grace period");
+        };
+        assert!(matches!(
+            poll(&queue, "third", &mut third),
+            Attempt::Blocked(_)
+        ));
+        assert!(third.stalled_head.is_none());
+        drop(slot);
+        assert!(matches!(
+            poll(&queue, "third", &mut third),
+            Attempt::Blocked(_)
+        ));
+        third.stalled_head = Some((1, Instant::now() - Timing::REAL.grace));
+        assert!(matches!(
+            poll(&queue, "third", &mut third),
+            Attempt::Started(_)
+        ));
+        assert!(head.exists());
+    }
+
+    #[test]
+    fn a_busy_gate_pauses_the_grace_period() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 1);
+        fs::write(queue.dir.join("wait/1.wait"), Note::write("head").unwrap()).unwrap();
+        let mut run = Ticket::new(&queue);
+        // Leave ample time for the assertions without sleeping between polls.
+        let timing = Timing {
+            poll: Duration::from_secs(5),
+            grace: Duration::from_secs(10),
+            ..Timing::REAL
+        };
+        let check = |ticket: &mut Ticket<'_>| {
+            queue
+                .try_start("run", &timing, &mut || Memory::Unknown, ticket)
+                .unwrap()
+        };
+        assert!(matches!(check(&mut run), Attempt::Blocked(_)));
+        let since = Instant::now() - timing.grace;
+        run.stalled_head = Some((1, since));
+        let gate = queue.enter_gate().unwrap().expect("the gate");
+        assert!(matches!(check(&mut run), Attempt::Busy));
+        assert_eq!(run.stalled_head, Some((1, since + timing.poll)));
+        drop(gate);
+        assert!(matches!(check(&mut run), Attempt::Blocked(_)));
+        assert_eq!(run.stalled_head, Some((1, since + timing.poll)));
+
+        // A busy poll just after the head changed cannot put the start
+        // of its grace period in the future.
+        let _gate = queue.enter_gate().unwrap().expect("the gate");
+        let before = Instant::now();
+        run.stalled_head = Some((1, before));
+        assert!(matches!(check(&mut run), Attempt::Busy));
+        let (head, paused) = run.stalled_head.expect("the same head");
+        assert_eq!(head, 1);
+        assert!((before..=Instant::now()).contains(&paused));
+    }
+
+    #[test]
+    fn a_run_whose_ticket_disappears_rejoins_at_the_back() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 1);
+        let holder = start(&queue, "holder");
+        let mut run = Ticket::new(&queue);
+        assert!(matches!(poll(&queue, "run", &mut run), Attempt::Blocked(_)));
+        let wait = queue.dir.join("wait");
+        fs::write(wait.join("2.wait"), Note::write("other").unwrap()).unwrap();
+        fs::remove_file(wait.join("1.wait")).unwrap();
+        drop(holder);
+        assert!(matches!(poll(&queue, "run", &mut run), Attempt::Blocked(_)));
+        let note = fs::read_to_string(wait.join("3.wait")).expect("a new ticket");
+        assert_eq!(Note::read(&note).unwrap().name, "run");
+    }
+
+    #[test]
+    fn an_unreadable_own_ticket_does_not_cause_a_second_registration() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 1);
+        let _holder = start(&queue, "holder");
+        let mut run = Ticket::new(&queue);
+        assert!(matches!(poll(&queue, "run", &mut run), Attempt::Blocked(_)));
+        let wait = queue.dir.join("wait");
+        let own = wait.join("1.wait");
+        fs::remove_file(&own).unwrap();
+        fs::create_dir(&own).unwrap();
+        assert!(matches!(poll(&queue, "run", &mut run), Attempt::Blocked(_)));
+        assert!(own.is_dir());
+        assert!(!wait.join("2.wait").exists());
+    }
+
+    #[test]
+    fn numbering_passes_both_unreadable_and_dead_tickets() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 1);
+        let _holder = start(&queue, "holder");
+        let wait = queue.dir.join("wait");
+        let unreadable = wait.join("7.wait");
+        fs::create_dir(&unreadable).unwrap();
+        let mut first = Ticket::new(&queue);
+        assert!(matches!(
+            poll(&queue, "first", &mut first),
+            Attempt::Blocked(_)
+        ));
+        assert!(unreadable.is_dir());
+        assert!(wait.join("8.wait").is_file());
+
+        // A ticket removed during this scan still counts for numbering.
+        let dead = wait.join("9.wait");
+        fs::write(&dead, format!("{} gone 0\ndead\n", ended_pid())).unwrap();
+        let mut second = Ticket::new(&queue);
+        assert!(matches!(
+            poll(&queue, "second", &mut second),
+            Attempt::Blocked(_)
+        ));
+        assert!(!dead.exists());
+        assert!(wait.join("10.wait").is_file());
+    }
+
+    #[test]
+    fn only_time_with_the_same_head_and_an_eligible_slot_counts() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 2);
+        let first = start(&queue, "first");
+        let wait = queue.dir.join("wait");
+        let head = wait.join("1.wait");
+        let next = wait.join("2.wait");
+        fs::write(&head, Note::write("head").unwrap()).unwrap();
+        fs::write(&next, Note::write("next").unwrap()).unwrap();
+        let mut last = Ticket::new(&queue);
+        let poll = |ticket: &mut Ticket<'_>, ramp_up, memory| {
+            queue
+                .try_start("last", &timing(ramp_up), &mut || memory, ticket)
+                .unwrap()
+        };
+        let eligible = |ticket: &mut Ticket<'_>| poll(ticket, Duration::ZERO, Memory::Spare);
+        let stall = |seq| Some((seq, Instant::now() - Timing::REAL.grace));
+        for (ramp_up, memory) in [
+            (FOREVER, Memory::Spare),
+            (Duration::ZERO, Memory::Tight),
+            (Duration::ZERO, Memory::Unknown),
+        ] {
+            assert!(matches!(eligible(&mut last), Attempt::Blocked(_)));
+            assert_eq!(last.stalled_head.unwrap().0, 1);
+            last.stalled_head = stall(1);
+            assert!(matches!(
+                poll(&mut last, ramp_up, memory),
+                Attempt::Blocked(_)
+            ));
+            assert!(last.stalled_head.is_none());
+        }
+        drop(first);
+        last.stalled_head = stall(1);
+        fs::remove_file(head).unwrap();
+        assert!(matches!(eligible(&mut last), Attempt::Blocked(_)));
+        assert_eq!(last.stalled_head.unwrap().0, 2);
+        last.stalled_head = stall(2);
+        assert!(matches!(eligible(&mut last), Attempt::Started(_)));
+        assert!(next.exists());
+        assert!(!wait.join("3.wait").exists());
+    }
+
+    #[test]
+    fn an_abandoned_wait_removes_only_its_own_ticket() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 1);
+        let _first = start(&queue, "first");
+        let join = || {
+            let mut ticket = Ticket::new(&queue);
+            let attempt = queue
+                .try_start("second", &Timing::REAL, &mut || Memory::Spare, &mut ticket)
+                .unwrap();
+            assert!(matches!(attempt, Attempt::Blocked(_)));
+            ticket
+        };
+        let path = queue.dir.join("wait/1.wait");
+        let ticket = join();
+        assert!(path.exists());
+        drop(ticket);
+        assert!(!path.exists());
+        let ticket = join();
+        let other = Note::write("replacement").unwrap();
+        fs::write(&path, &other).unwrap();
+        drop(ticket);
+        assert_eq!(fs::read_to_string(path).unwrap(), other);
+    }
+
+    #[test]
+    fn waiting_times_do_not_determine_ticket_order() {
+        let dir = queue_dir();
+        let queue = queue(&dir, 1);
+        let dir = queue.dir.join("wait");
+        let note = Note::write("head\nname").unwrap();
+        let joined = Note::read(&note).unwrap().started;
+        fs::write(dir.join("9.wait"), &note).unwrap();
+        let line = |now| Tickets::read(&queue, None).line(now).unwrap();
+        let before = joined - Duration::from_secs(1);
+        let after = joined + Duration::from_secs(245);
+        assert_eq!(line(before), "waiting: 1 run: head name");
+        assert_eq!(line(after), "waiting: 1 run, for 4m05s: head name");
+        let writer = note.lines().next().unwrap().rsplit_once(' ').unwrap().0;
+        fs::write(dir.join("10.wait"), format!("{writer} 0\nlater\n")).unwrap();
+        assert_eq!(line(before), "waiting: 2 runs, the first: head name");
+        assert_eq!(
+            line(after),
+            "waiting: 2 runs, the first for 4m05s: head name"
+        );
+
+        let waiter = wait(&queue, "last", Duration::ZERO, Memory::Spare);
+        let reason = "head name (it joined the queue earlier)";
+        assert_eq!(waiter.message(), format!("waiting for {reason}"));
+        let still = waiter.message();
+        assert!(still.starts_with("still waiting after "), "{still}");
+        assert!(still.ends_with(&format!("s for {reason}")), "{still}");
+        assert!(dir.join("11.wait").is_file());
+        fs::remove_file(dir.join("9.wait")).unwrap();
+        fs::remove_file(dir.join("10.wait")).unwrap();
+        let _run = waiter.reported_turn();
+    }
+
     #[test]
     fn a_waiting_run_keeps_naming_the_current_holder() {
         let dir = queue_dir();
@@ -942,7 +1371,12 @@ mod tests {
         let queue = queue(&dir, 2);
         let mut unknown = || Memory::Unknown;
         let attempt = queue
-            .try_start(&name("first"), FOREVER, &mut unknown)
+            .try_start(
+                &name("first"),
+                &timing(FOREVER),
+                &mut unknown,
+                &mut Ticket::new(&queue),
+            )
             .expect("an attempt");
         assert!(matches!(attempt, Attempt::Started(_)));
         assert_eq!(holder(&queue, 1), name("first"));
@@ -1100,7 +1534,7 @@ mod tests {
         let first = start(&queue, "first");
         let waiter = wait(&queue, "second", Duration::ZERO, Memory::Spare);
         assert_eq!(waiter.message(), format!("waiting for {}", name("first")));
-        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock"]);
+        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock", "wait"]);
         drop(first);
         let _second = waiter.reported_turn();
     }
@@ -1114,13 +1548,13 @@ mod tests {
         set_up(&queue, 4).expect("grow the queue");
         assert_eq!(
             files(&queue),
-            ["1.lock", "2.lock", "3.lock", "4.lock", "gate.lock"]
+            ["1.lock", "2.lock", "3.lock", "4.lock", "gate.lock", "wait"]
         );
 
         let first = start(&queue, "first");
         drop(wait(&queue, "second", Duration::ZERO, Memory::Spare).turn());
         set_up(&queue, 1).expect("shrink the queue");
-        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock"]);
+        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock", "wait"]);
         assert_eq!(holder(&queue, 1), name("first"));
         drop(first);
     }
@@ -1135,6 +1569,8 @@ mod tests {
         let waiter = wait(&queue, "second", FOREVER, Memory::Spare);
         waiter.until("(another run is still starting)");
 
+        let ticket = queue.dir.join("wait/1.wait");
+        let before = fs::read_to_string(&ticket).expect("registered before setup");
         // The waiting run keeps taking the gate, so setup may find it busy.
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -1147,11 +1583,13 @@ mod tests {
         }
         age(&queue, 1);
         waiter.until(&format!("s for {}", name("first")));
-        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock"]);
+        assert_eq!(fs::read_to_string(&ticket).unwrap(), before);
+        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock", "wait"]);
         drop(first);
         let _second = waiter.reported_turn();
+        assert!(!ticket.exists());
         assert_eq!(holder(&queue, 1), name("second"));
-        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock"]);
+        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock", "wait"]);
     }
 
     /// The other order: the run takes the slot before setup looks.
@@ -1202,7 +1640,7 @@ mod tests {
         assert_eq!(files(&queue), before);
         drop(second);
         set_up(&queue, 1).expect("shrink the queue");
-        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock"]);
+        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock", "wait"]);
     }
 
     #[test]
@@ -1253,7 +1691,10 @@ mod tests {
         // The run that follows finds what status told, and status left
         // nothing behind to stand in its way.
         let second = wait(&queue, "second", Duration::ZERO, Memory::Spare).turn();
-        assert_eq!(before, ["1.holder", "1.lock", "2.lock", "gate.lock"]);
+        assert_eq!(
+            before,
+            ["1.holder", "1.lock", "2.lock", "gate.lock", "wait"]
+        );
         assert!(report(Memory::Spare).ends_with("a new run would wait for a free slot"));
         // Inside a queued command the same queue is shown, but a run
         // started there does not wait for it.
@@ -1303,7 +1744,7 @@ mod tests {
         let queue = queue(&dir, 1);
         let unrecorded = start(&queue, "first");
         unrecorded.record(0, "/work", "first");
-        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock"]);
+        assert_eq!(files(&queue), ["1.holder", "1.lock", "gate.lock", "wait"]);
         drop(unrecorded);
 
         let log = queue.dir.join("runs.log");

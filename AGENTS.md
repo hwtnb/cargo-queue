@@ -27,21 +27,33 @@ examples, and update README with them.
   variables when a protected binary such as `/usr/bin/env` or `/bin/sh`
   starts; never start the command through one, or a directly invoked `$CARGO`
   loses rustup's library path.
-- Files: the queue directory holds `N.lock` per slot and `gate.lock`. The
-  slots that exist are the runs that may go at once; only `--setup` removes
-  them, and a run creates slot 1 when there is none. Lock files are only
-  opened and locked, never written. The holder note lives in `N.holder` and
-  has two lines: `<PID> <incarnation> <start in Unix seconds>`, then
-  `pid <PID> in <cwd>: <command>`, which waiting runs print. On Linux, macOS
-  and Windows it counts only while the process with that pid and incarnation
-  runs. Other Unix systems check only whether the pid exists. Where
+- Files: the queue directory holds `N.lock` per slot, `gate.lock`, and
+  `wait/N.wait` tickets for waiting runs. The slots that exist are the runs
+  that may go at once; only `--setup` removes them, and a run creates slot 1
+  when there is none. `--setup` also creates `wait/`; a waiting run creates
+  it on demand if it can. Lock files are only opened and locked, never
+  written. The holder note lives in `N.holder` and has two lines:
+  `<PID> <incarnation> <start in Unix seconds>`, then
+  `pid <PID> in <cwd>: <command>`, which waiting runs print. Each ticket
+  `wait/N.wait` uses the same two-line format (recording when the run joined,
+  owner-only on Unix, unlocked so Windows readers can inspect it), is
+  numbered above the highest existing ticket in `wait/` under `gate.lock`
+  (starting again at 1 once `wait/` is empty), is removed when the run starts
+  if its contents still match, and is cleaned up by later runs only when read
+  and found dead or malformed. On Linux (within the same PID namespace),
+  macOS and Windows a note or ticket counts only while the process with that
+  pid and incarnation runs. Other Unix systems check only whether the pid
+  exists. Where
   `runs.log` exists, each run that took a slot appends one line when its
   command has ended, with the tab-separated fields README lists. Only
   `--log` creates that file, and nothing shortens it.
-- Messages: the "waiting for", "still waiting after" and "started after"
-  lines on stderr and the lines of `--status` on stdout, as README shows
-  them. `--status` judges a new run with the code a real run uses; keep it
-  so.
+- Messages: the "waiting for" (including `(it joined the queue earlier)`
+  when yielding a free slot), "still waiting after" and "started after"
+  lines on stderr and the lines of `--status` on stdout (including
+  `waiting:` when waiters exist or `wait/` cannot be read, and `a new run
+  would wait for an earlier run` / `for N earlier runs`), as README shows
+  them. `--status` judges a new run with the code a real run uses and never
+  registers or cleans tickets; keep it so.
 - Signals: on Unix, `SIGTERM` and `SIGHUP` are forwarded to the command, and
   `SIGINT` is forwarded unless cargo-queue has finished starting the command
   and confirms at forwarding time that both processes share their controlling
@@ -58,8 +70,8 @@ examples, and update README with them.
   `process::exit` because `ExitCode` cannot carry Windows' 32-bit exit codes,
   so `app::run` must drop every guard before it returns.
 - `src/cli.rs` parses arguments into an `Invocation` without side effects.
-  `src/queue.rs` owns the lock, the holder note and the record of runs.
-  `src/child.rs` builds the
+  `src/queue.rs` (with `src/queue/tickets.rs`) owns the lock, the holder
+  note, waiter tickets and the record of runs. `src/child.rs` builds the
   command, supervises it and maps how it ended to an exit code. The
   queue's rules are unit-tested in `queue.rs` with injected timing and
   memory, since real memory is not under a test's control.

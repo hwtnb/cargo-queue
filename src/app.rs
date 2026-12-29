@@ -45,14 +45,20 @@ Ctrl-C and Ctrl-Break reach the command through the console.
 `cargo-queue --setup <slots>` sets how many runs may go at once in the same
 queue directory, and runs nothing. Without a number it sets one slot, the
 same as before any setup. It changes nothing while a slot it would remove
-is in use. A run with nothing else running always starts. Beside others, it
-starts only when a slot is free, each of them recorded a start about 30 seconds
-ago or earlier, and memory is to spare. No run starts beside one that could
-not write its note.
+is in use. A run needs a free slot. To start beside others, it also needs
+memory to spare and every running command to have recorded a start about
+30 seconds ago or earlier. No run starts beside one that left no note.
 
-`cargo-queue --status` prints who holds each slot and for how long, what the
-memory check says, and whether a run started now would start or wait. It
-changes nothing and reserves nothing.
+Runs that have to wait leave numbered tickets in wait/ and take turns in
+ticket order. If the first waiter leaves a usable slot idle, a later run
+may take it after about two seconds per waiter ahead of it. A run that
+cannot write a ticket yields to waiters already in the queue when it first
+has to wait, but has no place of its own.
+
+`cargo-queue --status` prints who holds each slot and for how long, how many
+runs have tickets and who is first when any are waiting, what the memory
+check says, and whether a run started now would start or wait. It changes
+nothing and reserves nothing.
 
 `cargo-queue --log` creates runs.log in the queue directory, unless it is
 there already, and runs nothing. While that file exists, each run that takes
@@ -65,7 +71,7 @@ Codex's workspace-write mode) still queues, but the files must exist already:
 run `cargo-queue --setup` outside the sandbox after installing.
 Waiters print the holders recorded in N.holder beside each N.lock, or \"another
 build\" when a holder could not record itself, and print them again every
-minute.
+minute. When yielding a usable slot, they name the earlier waiter instead.
 
 Exit status: the command's own; 128+N if signal N ended it on Unix; 127 if it
 was not found; 126 if it could not be started; 2 for usage errors, including a

@@ -98,24 +98,30 @@ cargo-queue: waiting for pid 4242 in /home/me/a: cargo clippy (memory is under p
 cargo-queue: waiting for pid 4242 in /home/me/a: cargo clippy (memory information is unavailable)
 cargo-queue: waiting for another build (another run did not record when it started)
 cargo-queue: waiting for pid 4242 in /home/me/a: cargo clippy (another run is still starting)
+cargo-queue: waiting for pid 5150 in /home/me/b: cargo test (it joined the queue earlier)
 ```
 
 `cargo-queue --status` shows the queue without joining it: who holds each
-slot and for how long, what the memory check says, and what a run started now
-would do. It is useful when a command's output is filtered and the waiting
-lines are lost.
+slot and for how long, how many runs are waiting and who is first when any
+wait, what the memory check says, and what a run started now would do. It is
+useful when a command's output is filtered and the waiting lines are lost.
 
 ```text
 $ cargo-queue --status
 queue: /home/me/.cache/cargo-queue
 slot 1: pid 4242 in /home/me/a: cargo test -j 2 (held for 3m12s)
 slot 2: free
+waiting: 2 runs, the first for 4m05s: pid 5150 in /home/me/b: cargo test
 memory: under pressure
 a new run would wait (memory is under pressure)
 ```
 
-The last line is true for that moment only; nothing is reserved. When another
-run holds `gate.lock` just then, it says that a new run cannot be judged.
+When no run is waiting, the `waiting:` line is omitted; when `wait/` cannot
+be read, it prints `waiting: unavailable`. When a slot is otherwise usable
+but earlier waiters hold tickets, the last line prints `a new run would wait
+for an earlier run` (or `for N earlier runs`). The last line is true for that
+moment only; nothing is reserved. When another run holds `gate.lock` just
+then, it says that a new run cannot be judged.
 Before the queue is set up, `--status` ends with this message.
 
 ```text
@@ -147,7 +153,7 @@ when it is short and does little besides run Cargo."
 | `--background` | Lowers the command's priority. On macOS it applies background priority directly (efficiency cores on Apple silicon and low I/O priority), which can make builds much slower; if macOS denies the change (as in some sandboxes), cargo-queue warns on stderr and runs the command without lowering its priority. On Windows it uses the below-normal priority class. Other systems reject it. |
 | `CARGO_QUEUE_DIR` | The directory that holds the queue's files. Defaults to `~/.cache/cargo-queue`. To share a custom queue across projects, use the same absolute path, for example `CARGO_QUEUE_DIR=/path/to/shared-queue`. |
 | `--setup [<slots>]` | Gives the queue that many slots, one without a number, and runs nothing. |
-| `--status` | Prints the slots, the memory check and what a new run would do. Creates and changes nothing. |
+| `--status` | Prints the slots, any waiting runs, the memory check and what a new run would do. Creates and changes nothing. |
 | `--log` | Creates `runs.log` in the queue directory, where each later run adds a line, and runs nothing. Leaves a record already there as it is. |
 | `CARGO_QUEUE_HELD` | Set to `1` for the command. A cargo-queue started inside it runs at once instead of waiting for its own ancestor. Remove it when spawning a detached process that needs to queue after the command exits (see Limitations). |
 
@@ -219,8 +225,22 @@ counts only while the process that wrote it is running. Other Unix systems
 check only whether the pid exists. The note lives in its own file because a
 Windows lock keeps other processes from reading the locked file.
 
-A run starts at once when no other run is running. Beside other runs, it
-starts only when all of the following hold:
+A run that has to wait writes a numbered ticket `wait/1.wait`, `wait/2.wait`
+and so on (numbered above the highest ticket in `wait/` under `gate.lock`,
+starting again at 1 once `wait/` is empty) in the same two-line format,
+recording when it joined the queue; on Unix the ticket is readable and
+writable by its owner alone. Waiting runs take turns in ticket order and
+remove their ticket when they start. Tickets read and found dead or malformed
+are cleaned up by later runs under `gate.lock`; `--status` only reads them.
+If the first waiter leaves an otherwise usable slot idle (for example if it
+was stopped with Ctrl-Z), a later run may take the slot after about two
+seconds per waiter ahead of it, without deleting that ticket. A run that
+cannot write a ticket, as in a read-only sandbox, yields to visible waiters
+that were already in the queue when it first had to wait, but has no place of
+its own.
+
+When its turn comes, a run starts at once when no other run is running.
+Beside other runs, it starts only when all of the following hold:
 
 - a slot is free;
 - every running run recorded a start about 30 seconds ago or earlier, since a
@@ -260,15 +280,22 @@ shows as "another build".
 
 - Editors, rust-analyzer and Cargo commands started without cargo-queue
   neither wait nor make others wait.
-- Waiting runs start in no particular order; the operating system's lock
-  does not promise first come, first served.
+- Ticket order applies only to runs that can write a ticket in `wait/`;
+  runs in a read-only sandbox or from older versions of cargo-queue have no
+  place of their own. A stopped waiter holds up an otherwise free slot for
+  about two seconds per waiter ahead before a later run takes it.
+- On Linux, processes in separate PID namespaces cannot verify each other's
+  PIDs, so sharing a writable queue directory across PID namespaces breaks
+  holder notes and wait tickets: each namespace treats the other's notes and
+  tickets as dead and removes its tickets. Slot locks remain exclusive.
 - A run stopped with Ctrl-Z at the moment it holds `gate.lock` keeps every
   other run from starting until it resumes. The others keep reporting that
   they wait.
-- On systems other than Linux, macOS and Windows, a note left by a run that
-  was killed counts for as long as any process has its pid, so waiting runs
-  may print it for a later run. Memory is never read there, so no run starts
-  beside another because of it.
+- On systems other than Linux, macOS and Windows, a note or ticket left by a
+  run that was killed counts for as long as any process has its pid, so
+  waiting runs may print it for a later run or yield a free slot for about
+  two seconds per stale ticket ahead. Memory is never read there, so no run
+  starts beside another because of it.
 - The memory check sees only the moment a run starts. Builds that grow
   later can still crowd memory, and running ones are not paused when they do.
 - A command stopped with Ctrl-Z keeps the lock until it resumes or ends.

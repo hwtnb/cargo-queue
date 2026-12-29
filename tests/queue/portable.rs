@@ -4,17 +4,20 @@ use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::sync::mpsc;
 use std::thread;
+use std::time::Instant;
 
 use libtest_mimic::Trial;
 
 use crate::child::ROLE;
 use crate::os;
-use crate::support::{Fixture, ReadOnly, Run, TIMEOUT, child_exe, wait_for_exit};
+use crate::support::{Fixture, ReadOnly, Run, TIMEOUT, child_exe, wait_for_exit, wait_until};
 
 pub fn trials() -> Vec<Trial> {
     trials![
         finish_reports_output_read_errors,
         runs_wait_for_the_holder_and_name_it,
+        waiters_take_turns_in_the_order_status_shows,
+        a_killed_waiter_is_ignored_then_removed_by_a_run,
         a_waiter_runs_with_stderr_closed,
         the_holder_note_is_cleared_afterwards,
         the_holder_name_stays_on_one_line,
@@ -34,6 +37,7 @@ pub fn trials() -> Vec<Trial> {
         status_shows_the_queue_and_changes_nothing,
         status_setup_and_log_reject_trailing_arguments,
         setup_takes_a_number_of_slots,
+        setup_names_the_wait_directory_it_cannot_create,
         setup_sets_the_slots_and_runs_nothing,
     ]
 }
@@ -78,6 +82,107 @@ fn runs_wait_for_the_holder_and_name_it() {
         waited.stderr
     );
     assert_eq!(fixture.read("log"), "first\nsecond\n");
+}
+
+/// A waiter may be polling while the test asks for status.
+fn status_lines(fixture: &Fixture, inside: bool) -> Vec<String> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let mut command = fixture.cargo_queue(&["--status"]);
+        if inside {
+            command.env("CARGO_QUEUE_HELD", "1");
+        }
+        let status = Run::start(command).finish();
+        assert!(status.status.success(), "{:?}", status.stderr);
+        if !status
+            .stdout
+            .iter()
+            .any(|line| line.ends_with("holds gate.lock"))
+        {
+            return status.stdout;
+        }
+        assert!(Instant::now() < deadline, "gate stayed busy");
+    }
+}
+
+fn waiters_take_turns_in_the_order_status_shows() {
+    let fixture = Fixture::new();
+    let (holder, held) = fixture.hold(&[]);
+    let mut first = fixture.start_child("hold", &["log", "first"]);
+    assert!(
+        first
+            .stderr_line()
+            .starts_with("cargo-queue: waiting for pid ")
+    );
+    let name = format!(
+        "pid {} in {}: {} log first",
+        first.pid(),
+        held.cwd,
+        child_exe()
+    );
+    let one = status_lines(&fixture, false);
+    assert!(one[2].starts_with("waiting: 1 run, for "), "{one:?}");
+    assert!(one[2].ends_with(&format!(": {name}")), "{one:?}");
+    assert!(one[3].starts_with("memory: "));
+    assert_eq!(one[4], "a new run would wait for a free slot");
+
+    let mut second = fixture.start_child("append", &["log", "second"]);
+    assert!(
+        second
+            .stderr_line()
+            .starts_with("cargo-queue: waiting for ")
+    );
+    let next = fixture.path("queue/wait/2.wait");
+    assert!(wait_until(Instant::now() + TIMEOUT, || next.is_file()));
+    let two = status_lines(&fixture, true);
+    assert!(
+        two[2].starts_with("waiting: 2 runs, the first for "),
+        "{two:?}"
+    );
+    assert!(two[2].ends_with(&format!(": {name}")), "{two:?}");
+    assert_eq!(
+        two[4],
+        "a run started here would start at once (inside a queued command)"
+    );
+
+    assert!(holder.finish().status.success());
+    first.stdout_line();
+    assert!(!fixture.path("queue/wait/1.wait").exists());
+    assert!(next.is_file());
+    assert!(first.finish().status.success());
+    assert!(second.finish().status.success());
+    assert_eq!(fixture.read("log"), "first\nsecond\n");
+    assert_eq!(fs::read_dir(fixture.path("queue/wait")).unwrap().count(), 0);
+    assert_eq!(status_lines(&fixture, false).len(), 4);
+}
+
+fn a_killed_waiter_is_ignored_then_removed_by_a_run() {
+    let fixture = Fixture::new();
+    let (holder, _) = fixture.hold(&[]);
+    let mut waiter = fixture.start_child("exit", &["0"]);
+    assert!(
+        waiter
+            .stderr_line()
+            .starts_with("cargo-queue: waiting for ")
+    );
+    let path = fixture.path("queue/wait/1.wait");
+    let note = fs::read(&path).expect("a ticket");
+    os::kill(waiter.pid());
+    assert!(!waiter.finish().status.success());
+    assert!(holder.finish().status.success());
+
+    let broken = fixture.path("queue/wait/2.wait");
+    fs::write(&broken, [0xff]).unwrap();
+    let lines = status_lines(&fixture, false);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[3], "a new run would start");
+    assert_eq!(fs::read(&path).unwrap(), note);
+    assert!(broken.exists());
+    let next = fixture.start_child("exit", &["0"]).finish();
+    assert!(next.status.success());
+    assert!(next.stderr.is_empty(), "{:?}", next.stderr);
+    assert!(!path.exists());
+    assert!(!broken.exists());
 }
 
 fn a_waiter_runs_with_stderr_closed() {
@@ -549,6 +654,18 @@ fn setup_takes_a_number_of_slots() {
     }
 }
 
+fn setup_names_the_wait_directory_it_cannot_create() {
+    let fixture = Fixture::new();
+    let wait = fixture.queue().join("wait");
+    fs::write(&wait, "keep").unwrap();
+    let run = fixture.start(&["--setup"]).finish();
+    assert_eq!(run.status.code(), Some(1));
+    let expected = format!("cargo-queue: cannot create {} (", wait.display());
+    assert!(run.stderr[0].starts_with(&expected), "{:?}", run.stderr);
+    assert_eq!(fs::read_to_string(wait).unwrap(), "keep");
+    assert!(!fixture.lock().exists());
+}
+
 fn setup_sets_the_slots_and_runs_nothing() {
     let fixture = Fixture::new();
     let queue = fixture.queue();
@@ -568,7 +685,7 @@ fn setup_sets_the_slots_and_runs_nothing() {
             [format!("cargo-queue: {} has 3 slots", queue.display())]
         );
     }
-    assert_eq!(files(), ["1.lock", "2.lock", "3.lock", "gate.lock"]);
+    assert_eq!(files(), ["1.lock", "2.lock", "3.lock", "gate.lock", "wait"]);
 
     // Slot 1 stays, so its run does not stand in the way.
     let (holder, _) = fixture.hold(&[]);
@@ -577,6 +694,6 @@ fn setup_sets_the_slots_and_runs_nothing() {
         run.stdout,
         [format!("cargo-queue: {} has 1 slot", queue.display())]
     );
-    assert_eq!(files(), ["1.holder", "1.lock", "gate.lock"]);
+    assert_eq!(files(), ["1.holder", "1.lock", "gate.lock", "wait"]);
     assert!(holder.finish().status.success());
 }
